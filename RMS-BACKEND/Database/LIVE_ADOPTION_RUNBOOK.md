@@ -25,7 +25,7 @@ This runbook governs the one-time EF Core baseline adoption and Phase 2 schema c
 
 Abort the live adoption immediately and keep maintenance mode active (do **not** proceed to Stage F or Stage H, and do **not** reopen application writes if `RMS` was modified) if **any** of the following conditions occurs:
 
-1. **Any active application SQL session:** One or more non-`@@SPID` sessions remain connected to `RMS` in `sys.dm_exec_sessions`, or any `RMS-BACKEND` / `dotnet` write host process or write job is still running.
+1. **Any active application SQL session:** One or more user sessions referencing `RMS` (active requests via `sys.dm_exec_requests`, idle/active sessions in `RMS` database context via `sys.sysprocesses`, or sessions holding locks on `RMS` via `sys.dm_tran_locks`) remain connected excluding `@@SPID`, or any `RMS-BACKEND` host / RMS background worker / RMS write job process is still running.
 2. **Backup verification failure:** `BACKUP DATABASE` exits non-zero, either backup file is missing or zero bytes, SHA-256 hash comparison between the primary and off-project copies fails, or `RESTORE VERIFYONLY WITH CHECKSUM` fails on either copy.
 3. **Baseline verifier errors:** Stage F (`--apply-migrations --adopt-existing-baseline`) returns `Baseline adoption refused:` with structural diagnostics, any `RmsSchemaVerifier` error, or a non-zero exit code.
 4. **Unexpected schema changes:**
@@ -42,39 +42,164 @@ Execute all commands from the repository root (`C:\Users\basil\Downloads\RMS\RMS
 ### Stage A — Enable Maintenance Mode & Stop All Application Write Processes
 
 1. Enable maintenance mode (block incoming user/API writes at the reverse proxy, frontend gateway, or host configuration) and announce the maintenance window.
-2. Stop all running `RMS-BACKEND` / `dotnet` API host instances, background workers, scheduled tasks, and any frontend dev proxies sending writes to `RMS`.
-3. Confirm zero application host processes remain active:
+2. Stop all running `RMS-BACKEND` API host instances, RMS background workers, RMS scheduled jobs, and any RMS frontend dev proxies sending writes to `RMS`.
+3. Inspect running processes by **executable path and command line** (`Win32_Process`) so only RMS hosts/workers are treated as blockers and unrelated `.NET` (`dotnet.exe`) applications on the machine are **not** falsely flagged:
 
 ```powershell
-Get-Process -Name dotnet, RMS-BACKEND -ErrorAction SilentlyContinue
+$repoRoot = "C:\Users\basil\Downloads\RMS\RMS"
+$candidates = Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -in @('RMS-BACKEND.exe', 'dotnet.exe', 'node.exe', 'pwsh.exe', 'powershell.exe')
+}
+
+$rmsBlockers = @()
+$unrelatedDotnet = @()
+
+foreach ($proc in $candidates) {
+    $exe = [string]$proc.ExecutablePath
+    $cmd = [string]$proc.CommandLine
+
+    # Ignore the current PowerShell shell running this diagnostic check
+    if ($proc.ProcessId -eq $PID) { continue }
+
+    $isRmsBackendHost = ($proc.Name -ieq 'RMS-BACKEND.exe') -or
+        ($proc.Name -ieq 'dotnet.exe' -and ($cmd -match '(?i)(RMS-BACKEND(\.dll|\.csproj)?|RMS\.Api)' -or $exe -like "$repoRoot\RMS-BACKEND*" -or $cmd -like "*$repoRoot\RMS-BACKEND*"))
+
+    $isRmsWorkerOrProxy = ($cmd -match '(?i)\bRMS[-_.]?(Worker|Job|Scheduler|Sync)\b') -or
+        ($exe -like "$repoRoot*") -or
+        ($cmd -like "*$repoRoot*")
+
+    if ($isRmsBackendHost) {
+        $rmsBlockers += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $proc.Name
+            Category       = 'RMS-BACKEND Host (BLOCKER)'
+            ExecutablePath = $exe
+            CommandLine    = $cmd
+        }
+    }
+    elseif ($isRmsWorkerOrProxy) {
+        $rmsBlockers += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $proc.Name
+            Category       = 'RMS Worker / Job / Dev Proxy (BLOCKER)'
+            ExecutablePath = $exe
+            CommandLine    = $cmd
+        }
+    }
+    elseif ($proc.Name -ieq 'dotnet.exe') {
+        $unrelatedDotnet += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $proc.Name
+            Category       = 'Unrelated .NET Process (Non-Blocking)'
+            ExecutablePath = $exe
+            CommandLine    = $cmd
+        }
+    }
+}
+
+Write-Host "=== RMS Blocking Processes (MUST BE 0) ==="
+$rmsBlockers | Format-Table -AutoSize
+Write-Host "RMS blocker count: $($rmsBlockers.Count)"
+
+Write-Host "=== Unrelated .NET Processes (Informational Only - NOT RMS Blockers) ==="
+$unrelatedDotnet | Format-Table ProcessId, Name, Category, ExecutablePath -AutoSize
+
+if ($rmsBlockers.Count -gt 0) {
+    throw "ABORT: $($rmsBlockers.Count) RMS process(es) are still running. Stop all RMS hosts/workers and re-run Stage A."
+}
 ```
 
-- **Expected output:** No `RMS-BACKEND` or application `dotnet` host processes returned.
-- **Abort condition:** Any application write process cannot be stopped or immediately restarts. **Abort before Stage B.**
+- **Expected output:** `RMS blocker count: 0`. Any unrelated `dotnet.exe` processes for other applications are listed separately as non-blocking informational output only.
+- **Abort condition:** Any `RMS-BACKEND Host` or `RMS Worker / Job / Dev Proxy` process remains running or immediately restarts. **Abort before Stage B.**
 
 ### Stage B — Verify Zero Active Application SQL Sessions
 
-Confirm no external SQL connections are attached to `RMS` (the `sqlcmd` probe itself connects to `master` so it does not hold a session on `RMS`):
+Confirm no external user SQL sessions are attached to `RMS`. The query runs from `master` (so the diagnostic connection never attaches to `RMS`) and combines three detection sources rather than relying on `sys.dm_exec_requests` alone or `sys.dm_exec_sessions.database_id`:
+
+1. **Active requests executing against `RMS`:** `sys.dm_exec_requests.database_id = DB_ID(N'RMS')`.
+2. **Idle or active sessions whose current database context is `RMS`:** `sys.sysprocesses.dbid = DB_ID(N'RMS')` *(Note: `sys.sysprocesses` is a deprecated SQL Server compatibility view used intentionally here for cross-version detection of idle session database context without referencing `sys.dm_exec_sessions.database_id`.)*
+3. **Sessions holding any locks on `RMS` (including idle connections holding shared database locks):** `sys.dm_tran_locks.resource_database_id = DB_ID(N'RMS')`.
+4. **User-session filter:** Joined to `sys.dm_exec_sessions` with `s.is_user_process = 1 AND s.session_id <> @@SPID` to capture all external user sessions while excluding SQL Server internal system threads and the current diagnostic connection.
 
 ```powershell
 sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -W -Q "
 SET NOCOUNT ON;
+DECLARE @TargetDbId int = DB_ID(N'RMS');
+
+;WITH TargetSessions AS (
+    -- 1. Active requests executing against RMS
+    SELECT r.session_id, N'ActiveRequest' AS DetectionSource
+    FROM sys.dm_exec_requests AS r
+    WHERE r.database_id = @TargetDbId
+
+    UNION
+
+    -- 2. Idle or active sessions whose current database context is RMS
+    --    (sys.sysprocesses is a deprecated compatibility view used intentionally
+    --     to detect idle session database context across SQL Server versions.)
+    SELECT p.spid AS session_id, N'CurrentDbContext' AS DetectionSource
+    FROM sys.sysprocesses AS p
+    WHERE p.dbid = @TargetDbId
+
+    UNION
+
+    -- 3. Sessions holding any locks (e.g. shared database or object locks) on RMS
+    SELECT l.request_session_id AS session_id, N'HeldLock' AS DetectionSource
+    FROM sys.dm_tran_locks AS l
+    WHERE l.resource_database_id = @TargetDbId
+)
 SELECT
     s.session_id,
     s.login_name,
     s.host_name,
     s.program_name,
     s.status,
-    s.last_request_end_time
-FROM sys.dm_exec_sessions AS s
-WHERE s.database_id = DB_ID(N'RMS')
-  AND s.is_user_process = 1
+    s.last_request_end_time,
+    STRING_AGG(ts.DetectionSource, N', ') WITHIN GROUP (ORDER BY ts.DetectionSource) AS DetectionSources
+FROM TargetSessions AS ts
+INNER JOIN sys.dm_exec_sessions AS s
+    ON s.session_id = ts.session_id
+WHERE s.is_user_process = 1
   AND s.session_id <> @@SPID
+GROUP BY
+    s.session_id,
+    s.login_name,
+    s.host_name,
+    s.program_name,
+    s.status,
+    s.last_request_end_time
 ORDER BY s.session_id;"
 ```
 
-- **Expected output:** Zero rows returned.
-- **Abort condition:** **Any active application SQL session** is listed. Identify and terminate the source client/service cleanly and re-run Stage B until zero rows are returned. **Do not proceed to Stage C while any active session exists.**
+#### Idle-Session Detection Validation Procedure (Read-Only Probe)
+
+Before trusting a zero-row result during a live change window, validate that the detector actively catches idle `RMS` sessions:
+
+1. Open an idle read-only SQL connection to `RMS` (with `Pooling=false` so closing immediately ends the session, and execute `SELECT DB_NAME();` so both current database context and shared database locks are established).
+2. Run the Stage B session-detection query from a separate connection to `master`.
+3. Confirm the idle `RMS` session is returned (`status = sleeping`, `DetectionSources` containing `CurrentDbContext, HeldLock`).
+4. Close and dispose the idle connection.
+5. Re-run the Stage B session-detection query from `master` and confirm **zero** external `RMS` sessions remain.
+
+```powershell
+$idleConn = New-Object System.Data.SqlClient.SqlConnection(
+    "Server=(localdb)\MSSQLLocalDB;Database=RMS;Integrated Security=True;Pooling=false;Application Name=RMS_IdleProbe_Validation;")
+try {
+    $idleConn.Open()
+    $cmd = $idleConn.CreateCommand()
+    $cmd.CommandText = "SELECT DB_NAME();"
+    $null = $cmd.ExecuteScalar()
+    # Run Stage B master query here -> MUST return RMS_IdleProbe_Validation (status = sleeping)
+}
+finally {
+    if ($idleConn.State -ne 'Closed') { $idleConn.Close() }
+    $idleConn.Dispose()
+}
+# Re-run Stage B master query here -> MUST return 0 rows
+```
+
+- **Expected output:** Zero rows returned after closing the validation probe.
+- **Abort condition:** **Any active or idle external user SQL session** is listed. Identify and terminate the source client/service cleanly and re-run Stage B until zero rows are returned. **Do not proceed to Stage C while any external session exists.**
 
 ### Stage C — Capture Final Pre-Adoption Database Metadata & Data State
 
@@ -294,10 +419,11 @@ Because both `20261125205907_InitialRmsSchema` and `20261126160943_ConvergeRmsSc
 
 This procedure guarantees:
 - **Pre-restore abort gate:** If the recovery backup is missing or fails `RESTORE VERIFYONLY WITH CHECKSUM`, the script aborts **before** altering `RMS` into `SINGLE_USER`.
-- **Guaranteed `MULTI_USER` cleanup (`try` / `catch` / `finally`):** Even if `RESTORE DATABASE` fails midway, the `finally` block checks database state and returns `RMS` to `MULTI_USER` whenever `RMS` is `ONLINE`, while printing clear diagnostics if SQL Server left `RMS` in `RESTORING` / `RECOVERY_PENDING` / `SUSPECT` so the operator knows the exact next action (e.g., retry using the second independent off-project backup `$secondaryBak`).
+- **Unconditional `finally` database-state inspection on `master`:** Once recovery begins, the `finally` block **always** inspects `sys.databases` for `[RMS]` from `master`—regardless of whether intermediate flags were set. Whenever `state_desc = 'ONLINE'` and `user_access_desc` is `SINGLE_USER` or `RESTRICTED_USER`, it attempts `ALTER DATABASE [RMS] SET MULTI_USER;` unconditionally.
+- **Explicit non-`ONLINE` failure handling:** If `RMS` is left in `RESTORING`, `RECOVERY_PENDING`, or `SUSPECT`, the script **never** claims recovery succeeded, keeps maintenance mode enabled, explicitly instructs the operator **not** to start `RMS-BACKEND`, and prints full SQL state, session, and restore-history diagnostics with concrete next recovery steps.
 
-1. **Confirm maintenance mode is active** and zero `RMS-BACKEND` / `dotnet` write processes are running.
-2. **Execute the hardened `try` / `catch` / `finally` restore script** (pointing `$BackupPath` to the verified fresh Stage D backup—`$primaryBak`, or `$secondaryBak` if primary media failed):
+1. **Confirm maintenance mode is active** and run the Stage A narrow process check to confirm zero `RMS-BACKEND` hosts or RMS workers are running.
+2. **Execute the hardened `try` / `catch` / `finally` restore script** (all commands connect to `master`; point `$BackupPath` to the verified fresh Stage D backup—`$primaryBak`, or `$secondaryBak` if primary media failed):
 
 ```powershell
 $ServerInstance = "(localdb)\MSSQLLocalDB"
@@ -305,9 +431,6 @@ $DatabaseName   = "RMS"
 # Point to the verified fresh Stage D backup ($primaryBak) or independent off-project copy ($secondaryBak).
 # NEVER use the earlier Phase 3 test backup (RMS_pre_live_adoption_20261126_191403.bak) unless explicitly authorized after data-loss review.
 $BackupPath     = "<path-to-verified-fresh-RMS_live_adoption_backup.bak>"
-
-$singleUserEntered = $false
-$restoreSucceeded  = $false
 
 # 1. Pre-flight abort gate: verify backup file exists and passes CHECKSUM BEFORE touching RMS
 if ([string]::IsNullOrWhiteSpace($BackupPath) -or -not (Test-Path -LiteralPath $BackupPath)) {
@@ -327,17 +450,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 $verifyOut | ForEach-Object { Write-Host $_ }
 
+$restoreSucceeded = $false
 try {
-    # 2. Enter SINGLE_USER mode
+    # 2. Enter SINGLE_USER mode (connection stays on master)
     Write-Host "[2/4] Switching [$DatabaseName] to SINGLE_USER WITH ROLLBACK IMMEDIATE..."
     $suOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;" 2>&1
     if ($LASTEXITCODE -ne 0) {
         $suOut | ForEach-Object { Write-Host $_ }
         throw "Failed to set [$DatabaseName] to SINGLE_USER (exit code $LASTEXITCODE)."
     }
-    $singleUserEntered = $true
 
-    # 3. Restore database with CHECKSUM and full RECOVERY
+    # 3. Restore database with CHECKSUM and full RECOVERY (connection stays on master)
     Write-Host "[3/4] Restoring [$DatabaseName] from '$BackupPath'..."
     $restoreOut = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE DATABASE [$DatabaseName] FROM DISK = N'$sqlBackupPath' WITH REPLACE, RECOVERY, CHECKSUM, STATS = 10;" 2>&1
     $restoreOut | ForEach-Object { Write-Host $_ }
@@ -346,55 +469,82 @@ try {
     }
 
     $restoreSucceeded = $true
-    Write-Host "[4/4] RESTORE DATABASE succeeded."
+    Write-Host "[4/4] RESTORE DATABASE WITH RECOVERY completed."
 }
 catch {
     Write-Host ""
     Write-Host "================ RECOVERY FAILURE DIAGNOSTICS ================" -ForegroundColor Red
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "BackupPath: $BackupPath"
-    Write-Host "SingleUserEntered: $singleUserEntered | RestoreSucceeded: $restoreSucceeded"
+    Write-Host "RestoreSucceeded: $restoreSucceeded"
 
-    Write-Host "--- Current sys.databases state ---"
+    Write-Host "--- Current sys.databases state (queried from master) ---"
     sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';"
 
-    Write-Host "--- Active user sessions referencing [$DatabaseName] ---"
-    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT session_id, login_name, host_name, program_name, status FROM sys.dm_exec_sessions WHERE database_id = DB_ID(N'$DatabaseName') AND is_user_process = 1 AND session_id <> @@SPID;"
+    Write-Host "--- External user sessions referencing [$DatabaseName] ---"
+    sqlcmd -S $ServerInstance -d master -E -W -Q "
+SET NOCOUNT ON;
+DECLARE @TargetDbId int = DB_ID(N'$DatabaseName');
+;WITH TargetSessions AS (
+    SELECT r.session_id, N'ActiveRequest' AS DetectionSource FROM sys.dm_exec_requests AS r WHERE r.database_id = @TargetDbId
+    UNION
+    SELECT p.spid AS session_id, N'CurrentDbContext' AS DetectionSource FROM sys.sysprocesses AS p WHERE p.dbid = @TargetDbId
+    UNION
+    SELECT l.request_session_id AS session_id, N'HeldLock' AS DetectionSource FROM sys.dm_tran_locks AS l WHERE l.resource_database_id = @TargetDbId
+)
+SELECT s.session_id, s.login_name, s.host_name, s.program_name, s.status,
+       STRING_AGG(ts.DetectionSource, N', ') WITHIN GROUP (ORDER BY ts.DetectionSource) AS DetectionSources
+FROM TargetSessions AS ts
+INNER JOIN sys.dm_exec_sessions AS s ON s.session_id = ts.session_id
+WHERE s.is_user_process = 1 AND s.session_id <> @@SPID
+GROUP BY s.session_id, s.login_name, s.host_name, s.program_name, s.status
+ORDER BY s.session_id;"
 
-    Write-Host "Operator guidance:" -ForegroundColor Yellow
-    Write-Host "  1. Keep maintenance mode ENABLED; do NOT start RMS-BACKEND."
-    Write-Host "  2. If state_desc is RESTORING or RECOVERY_PENDING, re-run this script with the verified second independent off-project backup copy."
-    Write-Host "  3. Do NOT run 'dotnet ef database update 0'."
+    Write-Host "--- Recent restore history (msdb) ---"
+    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT TOP 5 restore_date, destination_database_name, restore_type, replace, recovery FROM msdb.dbo.restorehistory WHERE destination_database_name = N'$DatabaseName' ORDER BY restore_date DESC;"
+
     Write-Host "==============================================================" -ForegroundColor Red
     throw
 }
 finally {
-    # Always attempt to return RMS to MULTI_USER whenever the database is ONLINE
-    if ($singleUserEntered -or $restoreSucceeded) {
-        Write-Host "[finally] Checking [$DatabaseName] access mode to ensure MULTI_USER is restored..."
-        $stateLines = sqlcmd -S $ServerInstance -d master -E -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
-        $dbState = ($stateLines | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
-        Write-Host "[finally] Observed database state before MULTI_USER check: $dbState"
+    # ALWAYS inspect [$DatabaseName] state from master once recovery has begun (no flag gating).
+    Write-Host "[finally] Inspecting [$DatabaseName] state from master..."
+    $stateLines = sqlcmd -S $ServerInstance -d master -E -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $dbState = ($stateLines | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+    Write-Host "[finally] Observed database state: $dbState"
 
-        if ($dbState -like "ONLINE|*") {
-            if ($dbState -ne "ONLINE|MULTI_USER") {
-                $muOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET MULTI_USER;" 2>&1
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Error "[finally] CRITICAL: Failed to return [$DatabaseName] to MULTI_USER (exit code $LASTEXITCODE). Manual DBA intervention required."
-                    $muOut | ForEach-Object { Write-Host $_ }
-                } else {
-                    Write-Host "[finally] [$DatabaseName] returned cleanly to ONLINE | MULTI_USER." -ForegroundColor Green
-                }
+    if ($dbState -like "ONLINE|*") {
+        if ($dbState -in @("ONLINE|SINGLE_USER", "ONLINE|RESTRICTED_USER")) {
+            Write-Host "[finally] [$DatabaseName] is $dbState; attempting ALTER DATABASE [$DatabaseName] SET MULTI_USER from master..."
+            $muOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET MULTI_USER;" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "[finally] CRITICAL: Failed to return [$DatabaseName] from $dbState to MULTI_USER (exit code $LASTEXITCODE). Keep maintenance mode ENABLED, do NOT start RMS-BACKEND, and escalate to DBA."
+                $muOut | ForEach-Object { Write-Host $_ }
             } else {
-                Write-Host "[finally] [$DatabaseName] is already ONLINE | MULTI_USER." -ForegroundColor Green
+                Write-Host "[finally] [$DatabaseName] access mode restored to ONLINE | MULTI_USER." -ForegroundColor Green
             }
         } else {
-            Write-Warning "[finally] [$DatabaseName] state is '$dbState' (not ONLINE); ALTER DATABASE SET MULTI_USER cannot execute until a valid RESTORE DATABASE ... WITH RECOVERY completes. Retry using the verified off-project backup copy."
+            Write-Host "[finally] [$DatabaseName] is ONLINE | MULTI_USER." -ForegroundColor Green
         }
-
-        Write-Host "[finally] Final database status:"
-        sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';"
     }
+    elseif ($dbState -match '^(RESTORING|RECOVERY_PENDING|SUSPECT)\|') {
+        Write-Host ""
+        Write-Host "================ CRITICAL: RECOVERY NOT COMPLETE ================" -ForegroundColor Red
+        Write-Host "[$DatabaseName] is currently in state '$dbState' - recovery did NOT succeed." -ForegroundColor Red
+        Write-Host "Required operator actions:" -ForegroundColor Yellow
+        Write-Host "  1. Keep maintenance mode ENABLED. Do NOT start RMS-BACKEND."
+        Write-Host "  2. Do NOT run 'dotnet ef database update 0' or 'ALTER DATABASE SET MULTI_USER' while non-ONLINE."
+        Write-Host "  3. Inspect the SQL Server error log and verify disk space / file permissions on LocalDB data files."
+        Write-Host "  4. Re-run this recovery procedure from master using the verified second independent off-project backup copy (`$secondaryBak)."
+        Write-Host "  5. If state_desc is RECOVERY_PENDING or SUSPECT after retrying with `$secondaryBak, escalate to a DBA before taking any further action."
+        Write-Host "=================================================================" -ForegroundColor Red
+    }
+    else {
+        Write-Error "[finally] CRITICAL: Unexpected or unavailable database state '$dbState' for [$DatabaseName]. Recovery did NOT succeed. Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+    }
+
+    Write-Host "[finally] Final database status (queried from master):"
+    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';"
 }
 ```
 
