@@ -2,7 +2,6 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using RMS_BACKEND.Data;
 using RMS_BACKEND.Controllers;
 using RMS_BACKEND.DTOs;
 using RMS_BACKEND.Models;
@@ -11,17 +10,15 @@ using Xunit;
 
 namespace RMS_BACKEND.Tests;
 
-public class EmployeeLifecycleTests
+[Collection(IsolatedRmsDatabaseCollection.Name)]
+public class EmployeeLifecycleTests(IsolatedRmsDatabaseFixture fixture)
 {
     [Trait("Category", "EmployeeLifecycle")]
     [Fact]
     public async Task Delete_marks_employee_inactive_without_removing_history_row()
     {
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(@"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;")
-            .Options;
-        await using var db = new ApplicationDbContext(options);
-        Assert.Equal("RMS", db.Database.GetDbConnection().Database);
+        await using var db = fixture.CreateDbContext();
+        Assert.Equal(fixture.DatabaseName, db.Database.GetDbConnection().Database);
         await using var transaction = await db.Database.BeginTransactionAsync();
         try
         {
@@ -54,11 +51,8 @@ public class EmployeeLifecycleTests
     [Fact]
     public async Task Reassigning_the_last_direct_report_demotes_the_old_manager()
     {
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(@"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;")
-            .Options;
-        await using var db = new ApplicationDbContext(options);
-        Assert.Equal("RMS", db.Database.GetDbConnection().Database);
+        await using var db = fixture.CreateDbContext();
+        Assert.Equal(fixture.DatabaseName, db.Database.GetDbConnection().Database);
         try
         {
             var oldManager = new Employee

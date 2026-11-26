@@ -49,7 +49,11 @@ public sealed class LoginAttemptGuard(ApplicationDbContext db)
     {
         var connectionString = db.Database.GetDbConnection().ConnectionString;
         var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!string.Equals(builder.InitialCatalog, "RMS", StringComparison.Ordinal))
+        var isPrimaryRms = string.Equals(builder.InitialCatalog, "RMS", StringComparison.Ordinal);
+        var isIsolatedTestRms = builder.InitialCatalog.StartsWith("RMS_EF_Test_", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(builder.DataSource, @"(localdb)\MSSQLLocalDB", StringComparison.OrdinalIgnoreCase)
+            && builder.IntegratedSecurity;
+        if (!isPrimaryRms && !isIsolatedTestRms)
             throw new InvalidOperationException("Login guard is restricted to RMS");
         return new SqlConnection(connectionString);
     }

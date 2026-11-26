@@ -2,10 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using RMS_BACKEND.Data;
 using RMS_BACKEND.DTOs;
@@ -16,28 +13,16 @@ using Xunit;
 
 namespace RMS_BACKEND.Tests;
 
-public class LeaveBalanceApiTests
+[Collection(IsolatedRmsDatabaseCollection.Name)]
+public class LeaveBalanceApiTests(IsolatedRmsDatabaseFixture fixture)
 {
-    private sealed class RmsFactory : WebApplicationFactory<Program>
-    {
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
-        {
-            builder.UseEnvironment("Testing");
-            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(
-                new Dictionary<string, string?>
-                {
-                    ["ConnectionStrings:DefaultConnection"] =
-                        @"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;"
-                }));
-        }
-    }
-
     [Fact]
     public async Task Manager_then_HR_final_approval_refreshes_the_employee_balance_API_once()
     {
-        const int requestId = 2000000200;
-        const int employeeId = 4;
-        using var factory = new RmsFactory();
+        const int managerId = 2000000201;
+        const int employeeId = 2000000202;
+        const int requestId = 2000000203;
+        using var factory = fixture.CreateFactory();
         using var employeeClient = factory.CreateClient();
         using var managerClient = factory.CreateClient();
         using var hrClient = factory.CreateClient();
@@ -47,6 +32,20 @@ public class LeaveBalanceApiTests
         var sessionIds = new List<Guid>();
         try
         {
+            db.Employees.AddRange(
+                new Employee
+                {
+                    Id = managerId, Code = "RMS_AUTOTEST_BALANCE_MGR", Name = "Balance API manager",
+                    Password = "temporary-test-password", DepartmentID = 7, EmployeeLevelId = 2,
+                    EmployeeRole = EmployeeRole.Manager, DateOfEmployment = new DateTime(2024, 1, 1)
+                },
+                new Employee
+                {
+                    Id = employeeId, Code = "RMS_AUTOTEST_BALANCE_EMP", Name = "Balance API employee",
+                    Password = "temporary-test-password", DepartmentID = 7, EmployeeLevelId = 2,
+                    ManagerId = managerId, EmployeeRole = EmployeeRole.Employee, DateOfEmployment = new DateTime(2024, 1, 1)
+                });
+            await db.SaveChangesAsync();
             db.Transactions.Add(new Transaction
             {
                 Id = requestId, EmployeeId = employeeId, TransactionTypesID = 2,
@@ -57,8 +56,8 @@ public class LeaveBalanceApiTests
             await db.SaveChangesAsync();
 
             var employeeToken = await sessions.IssueAsync(employeeId);
-            var managerToken = await sessions.IssueAsync(3);
-            var hrToken = await sessions.IssueAsync(1);
+            var managerToken = await sessions.IssueAsync(managerId);
+            var hrToken = await sessions.IssueAsync(fixture.HrEmployeeId);
             sessionIds.Add(await SessionIdForTokenAsync(db, employeeToken));
             sessionIds.Add(await SessionIdForTokenAsync(db, managerToken));
             sessionIds.Add(await SessionIdForTokenAsync(db, hrToken));
@@ -88,6 +87,7 @@ public class LeaveBalanceApiTests
             await db.RequestDecisionAudit.Where(a => a.TransactionId == requestId).ExecuteDeleteAsync();
             await db.Transactions.Where(t => t.Id == requestId).ExecuteDeleteAsync();
             await db.AuthSessions.Where(s => sessionIds.Contains(s.Id)).ExecuteDeleteAsync();
+            await db.Employees.Where(e => e.Id == employeeId || e.Id == managerId).ExecuteDeleteAsync();
         }
     }
 
