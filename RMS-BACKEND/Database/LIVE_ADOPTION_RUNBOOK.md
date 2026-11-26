@@ -1085,8 +1085,8 @@ $preStatePath = Join-Path $outputsDir "RMS_pre_adoption_state_$runTs.json"
 $preQuery = @"
 SET NOCOUNT ON;
 SELECT N'META|CapturedUtc|' + CONVERT(nvarchar(30), SYSUTCDATETIME(), 126)
-UNION ALL SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
-UNION ALL SELECT N'META|UserAccess|' + user_access_desc FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|DatabaseState|' + (state_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|UserAccess|' + (user_access_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
 UNION ALL SELECT N'META|EFHistory|' + ISNULL(CAST(OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') AS nvarchar(30)), N'NULL')
 UNION ALL SELECT N'METRIC|UserTables|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.tables WHERE is_ms_shipped = 0
 UNION ALL SELECT N'METRIC|DisabledOrUntrustedChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints WHERE is_disabled = 1 OR is_not_trusted = 1
@@ -1094,7 +1094,7 @@ UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FR
 UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
 UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
 UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
-UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
+UNION ALL SELECT N'SEQ|' + (name COLLATE DATABASE_DEFAULT) + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
 UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
 "@
 
@@ -1877,16 +1877,16 @@ Write-Host "Layer 1/2 PASS: Full structural verification (RmsSchemaVerifier.Veri
 # 3. Capture SQL post-adoption metrics and compute streaming RMS-FP-v2 lossless SHA-256 fingerprints across all 9 tables
 $postQuery = @"
 SET NOCOUNT ON;
-SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
-UNION ALL SELECT N'META|UserAccess|' + user_access_desc FROM sys.databases WHERE name = N'RMS'
-UNION ALL SELECT N'HIST|' + MigrationId + N'|' + ProductVersion FROM dbo.__EFMigrationsHistory
+SELECT N'META|DatabaseState|' + (state_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|UserAccess|' + (user_access_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'HIST|' + (MigrationId COLLATE DATABASE_DEFAULT) + N'|' + (ProductVersion COLLATE DATABASE_DEFAULT) FROM dbo.__EFMigrationsHistory
 UNION ALL SELECT N'METRIC|UserTables|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.tables WHERE is_ms_shipped = 0
 UNION ALL SELECT N'METRIC|DisabledOrUntrustedChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints WHERE is_disabled = 1 OR is_not_trusted = 1
 UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE is_disabled = 1
 UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
 UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
 UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
-UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
+UNION ALL SELECT N'SEQ|' + (name COLLATE DATABASE_DEFAULT) + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
 UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
 "@
 
@@ -2552,8 +2552,8 @@ Set-Variable -Name 'originalPreState' -Value $origParsed -Option ReadOnly
 $recoveryQuery = @"
 SET NOCOUNT ON;
 SELECT N'META|CapturedUtc|' + CONVERT(nvarchar(30), SYSUTCDATETIME(), 126)
-UNION ALL SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
-UNION ALL SELECT N'META|UserAccess|' + user_access_desc FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|DatabaseState|' + (state_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|UserAccess|' + (user_access_desc COLLATE DATABASE_DEFAULT) FROM sys.databases WHERE name = N'RMS'
 UNION ALL SELECT N'META|EFHistory|' + ISNULL(CAST(OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') AS nvarchar(30)), N'NULL')
 UNION ALL SELECT N'METRIC|UserTables|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.tables WHERE is_ms_shipped = 0
 UNION ALL SELECT N'METRIC|DisabledOrUntrustedChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints WHERE is_disabled = 1 OR is_not_trusted = 1
@@ -2561,7 +2561,7 @@ UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FR
 UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
 UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
 UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
-UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
+UNION ALL SELECT N'SEQ|' + (name COLLATE DATABASE_DEFAULT) + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
 UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
 "@
 
