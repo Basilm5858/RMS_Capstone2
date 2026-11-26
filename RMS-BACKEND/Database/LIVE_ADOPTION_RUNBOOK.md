@@ -32,7 +32,7 @@ Abort the live adoption immediately and keep maintenance mode active (do **not**
 3. **Baseline verifier errors:** Stage F (`--apply-migrations --adopt-existing-baseline`) returns `Baseline adoption refused:` with structural diagnostics, any `RmsSchemaVerifier` error, or a non-zero exit code.
 4. **Unexpected schema or data state:**
    - Pre-adoption `dbo.__EFMigrationsHistory` already exists (`EFHistory <> NULL`), database state is not `ONLINE` / `MULTI_USER`, or pre-adoption counts deviate from expected baseline (`UserTables = 9`, `TotalChecks = 13`, `TotalTriggers = 5`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `ConvergedEmpIndexes = 0`).
-   - Post-adoption state deviates from Stage C on any table row count, table checksum, sequence `current_value`, or `Statuses` identity value, or shows unexpected DDL changes beyond `dbo.__EFMigrationsHistory`, `IX_Employees_DepartmentID`, and `IX_Employees_ManagerId`, or any disabled/untrusted check constraint or disabled trigger.
+   - Post-adoption state deviates from Stage C on any table row count, versioned SHA-256 table fingerprint (`RMS-FP-v1`), schema fingerprint, sequence `current_value`, or `Statuses` identity value, or shows unexpected DDL changes beyond `dbo.__EFMigrationsHistory`, `IX_Employees_DepartmentID`, and `IX_Employees_ManagerId`, or any disabled/untrusted check constraint or disabled trigger.
 5. **Missing, shared-disk, or unverified independent backup:** Either the fresh post-quiesce primary backup or the second independent off-project backup copy is missing, has not passed `RESTORE VERIFYONLY WITH CHECKSUM` in the current change window, shares a Windows-visible disk with the repository or any RMS data/log file, involves an unsupported mount point/junction/reparse point or unmappable volume, lacks explicit operator physical-storage independence attestation in the change record, or attempts to rely only on the earlier Phase 3 test backup (`RMS_pre_live_adoption_20261126_191403.bak`).
 
 ---
@@ -193,20 +193,46 @@ if ($rmsBlockers.Count -gt 0) {
     throw "ABORT: $($rmsBlockers.Count) RMS application writer process(es) are still running. Stop all listed blockers and re-run Stage A."
 }
 
-# Manual listener check for RMS backend (launchSettings.json: 5190 HTTP, 7167 HTTPS) and Vite (5173 dev, 4173 preview)
-Write-Host "=== Listening RMS Backend & Frontend Ports (5173, 4173, 5190, 7167) ==="
-$rmsListeners = @(Get-NetTCPConnection -State Listen -LocalPort 5173, 4173, 5190, 7167 -ErrorAction SilentlyContinue |
-    Select-Object LocalAddress, LocalPort, OwningProcess, @{ N = 'ProcessName'; E = { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName } })
+# Fail-closed listener check for RMS backend (launchSettings.json: 5190 HTTP, 7167 HTTPS) and Vite (5173 dev, 4173 preview)
+Write-Host "=== Listening RMS Backend & Frontend Ports (5173, 4173, 5190, 7167) - Fail Closed ==="
+$watchedPorts = @(5173, 4173, 5190, 7167)
+try {
+    $allTcpListeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
+}
+catch {
+    throw "ABORT (FAIL CLOSED): Get-NetTCPConnection -State Listen failed ($($_.Exception.Message)). Do NOT assume zero active listeners; resolve network-query permissions/cmdlet availability and re-run Stage A."
+}
+
+$rmsListeners = @()
+foreach ($conn in @($allTcpListeners | Where-Object { $_.LocalPort -in $watchedPorts })) {
+    $procName = '<UNRESOLVABLE_PID>'
+    try {
+        $pObj = Get-Process -Id $conn.OwningProcess -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($pObj.ProcessName)) {
+            $procName = $pObj.ProcessName
+        }
+    }
+    catch {
+        $procName = '<UNRESOLVABLE_PID>'
+    }
+    $rmsListeners += [PSCustomObject]@{
+        LocalAddress  = $conn.LocalAddress
+        LocalPort     = $conn.LocalPort
+        OwningProcess = $conn.OwningProcess
+        ProcessName   = $procName
+    }
+}
+
 $rmsListeners | Format-Table -AutoSize
 if ($rmsListeners.Count -gt 0) {
-    throw "ABORT: Active listener(s) detected on RMS frontend/backend ports (5173, 4173, 5190, 7167). Stop the owning process(es) and re-run Stage A."
+    throw "ABORT: $($rmsListeners.Count) active listener(s) detected on RMS frontend/backend ports ($($watchedPorts -join ', ')). Stop the owning process(es) and re-run Stage A."
 }
-Write-Host "Stage A PASS: 0 detected RMS writer blockers, 0 uninspectable processes, and 0 listeners on ports 5173, 4173, 5190, 7167." -ForegroundColor Green
+Write-Host "Stage A PASS: 0 detected RMS writer blockers, 0 uninspectable processes, and Get-NetTCPConnection succeeded with 0 listeners on ports $($watchedPorts -join ', ')." -ForegroundColor Green
 ```
 
-- **Known limitation (not exhaustive):** Because `Win32_Process` does not expose working directories, automatic command-line matching is **not exhaustive** for a frontend Vite dev server (`FrontEnd/package.json`: `"dev": "vite"`, `"preview": "vite preview"`) or a `dotnet run` command launched with relative arguments from inside `RMS-BACKEND`. The listener check on ports `5173` (Vite dev), `4173` (Vite preview), `5190` (`launchSettings.json` HTTP), and `7167` (`launchSettings.json` HTTPS) plus manual review of any remaining `node.exe` / `dotnet.exe` processes is mandatory before leaving Stage A.
-- **Expected output:** `RMS blocker count: 0`, `Uninspectable count: 0`, zero listeners on `5173`, `4173`, `5190`, `7167`, and operator review confirms zero RMS frontend dev proxies or custom-port hosts.
-- **Abort condition:** Any `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, or `Known RMS Frontend Dev Proxy` process remains running, any listener exists on `5173`/`4173`/`5190`/`7167`, **or** process enumeration/metadata inspection fails (`Uninspectable count > 0`). **Abort before Stage B.**
+- **Known limitation (not exhaustive):** Because `Win32_Process` does not expose working directories, automatic command-line matching is **not exhaustive** for a frontend Vite dev server (`FrontEnd/package.json`: `"dev": "vite"`, `"preview": "vite preview"`) or a `dotnet run` command launched with relative arguments from inside `RMS-BACKEND`. The fail-closed listener check (`Get-NetTCPConnection -State Listen -ErrorAction Stop`) on ports `5173` (Vite dev), `4173` (Vite preview), `5190` (`launchSettings.json` HTTP), and `7167` (`launchSettings.json` HTTPS) plus manual review of any custom ports and remaining `node.exe` / `dotnet.exe` processes is mandatory before leaving Stage A.
+- **Expected output:** `RMS blocker count: 0`, `Uninspectable count: 0`, `Get-NetTCPConnection` completes without error and reports zero listeners on `5173`, `4173`, `5190`, `7167`, and manual review confirms zero RMS frontend dev proxies or custom-port hosts.
+- **Abort condition:** Any `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, or `Known RMS Frontend Dev Proxy` process remains running, `Get-NetTCPConnection` fails or is unavailable, any listener exists on `5173`/`4173`/`5190`/`7167`, **or** process enumeration/metadata inspection fails (`Uninspectable count > 0`). **Abort before Stage B.**
 
 ### Stage B — Verify Zero Active Application SQL Sessions
 
@@ -346,9 +372,18 @@ Write-Host "Validation step 5 PASS: sqlcmd exited 0 and 0 external RMS sessions 
 - **Expected output:** `sqlcmd` exits `0` and zero rows are returned after closing the validation probe.
 - **Abort condition:** Non-zero `sqlcmd` exit code (e.g., DMV permission denied / `VIEW SERVER STATE` missing) **or** any active or idle external user SQL session is listed. Never interpret empty output from a failed `sqlcmd` call as zero sessions. **Do not proceed to Stage C until `sqlcmd` exits `0` with zero external sessions.**
 
-### Stage C — Capture & Programmatically Validate Pre-Adoption Database State
+### Stage C — Capture & Programmatically Validate Pre-Adoption Database State (`RMS-FP-v1` SHA-256 Fingerprints)
 
-With all writes quiesced and zero active sessions confirmed, capture structured pipe-delimited records from `RMS`, parse every record into `$preState`, **programmatically assert every required pre-adoption value**, and **only then** persist `$preLog` and `$preStatePath`:
+With all writes quiesced and zero active sessions confirmed, Stage C captures:
+1. Structured SQL metadata, schema-health metrics, sequences, and `Statuses` identity via `sqlcmd -b`.
+2. **Deterministic, streaming, typed, length-framed SHA-256 table fingerprints (`RMS-FP-v1`)** for all 9 RMS tables using `System.Data.SqlClient.SqlDataReader` (`CommandBehavior.SequentialAccess`) and `System.Security.Cryptography.IncrementalHash` (`SHA256`):
+   - Covers every column of every table ordered by `sys.columns.column_id ASC` (all 57 columns across the 9 tables) and every row ordered by the complete primary key (`sys.index_columns.key_ordinal ASC`).
+   - Frames version (`RMS-FP-v1`), table name, column metadata (name, SQL type, max_length, precision, scale, nullability), primary-key column list, row boundaries (`0x10`/`0x11`), typed fields (distinct tags for `NULL` vs. empty string vs. zero vs. empty binary `0x`, 8-byte big-endian length prefixes, 64 KB chunked streaming for `varbinary(max)`, lossless `DateTime.Ticks` for `datetime2`, exact `SqlDecimal` precision/scale/sign/words for `decimal`, 16 raw bytes for `uniqueidentifier`), and row-count footer (`0xFF`).
+   - Fails closed on any unsupported SQL data type, missing/duplicate PK metadata, read failure, or missing/extra table—never falling back to weak checksums.
+   - Provides strong cryptographic change detection (not a mathematical claim of collision impossibility).
+3. **Fail-closed atomic evidence persistence (`Save-VerifiedEvidenceFile`):** writes `$preLog` and `$preStatePath` via `.incomplete.tmp` staging files with `-ErrorAction Stop`, prevents overwriting existing evidence, verifies non-zero size and exact UTF-8 readback (plus JSON deserialization structure verification for `$preStatePath`), and atomically renames only after verification succeeds.
+
+*(The shared functions `Get-RmsAllTableFingerprints` and `Save-VerifiedEvidenceFile` defined here are reused verbatim by Stage J to guarantee identical serialization and evidence validation.)*
 
 ```powershell
 $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
@@ -360,6 +395,401 @@ if (-not $currentDir.Equals($expectedRepoRoot, [System.StringComparison]::Ordina
 $outputsDir = Join-Path $currentDir 'outputs'
 if (-not (Test-Path -LiteralPath $outputsDir -PathType Container)) {
     throw "ABORT (FAIL CLOSED): Expected outputs directory '$outputsDir' does not exist. Create or verify the repository outputs directory before proceeding."
+}
+
+$script:RmsFingerprintVersion = 'RMS-FP-v1'
+$script:RmsExpectedTableColumns = [ordered]@{
+    AuthSessions         = 6
+    EmployeeLevels       = 3
+    Employees            = 10
+    LoginAttempts        = 3
+    MedicalDocuments     = 9
+    RequestDecisionAudit = 8
+    Statuses             = 3
+    Transactions         = 11
+    TransactionTypes     = 4
+}
+
+function Write-RmsFpBeInt16 {
+    param([System.Security.Cryptography.IncrementalHash]$Hasher, [int16]$Value)
+    $b = [BitConverter]::GetBytes($Value)
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($b) }
+    $Hasher.AppendData($b)
+}
+
+function Write-RmsFpBeInt32 {
+    param([System.Security.Cryptography.IncrementalHash]$Hasher, [int]$Value)
+    $b = [BitConverter]::GetBytes($Value)
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($b) }
+    $Hasher.AppendData($b)
+}
+
+function Write-RmsFpBeInt64 {
+    param([System.Security.Cryptography.IncrementalHash]$Hasher, [int64]$Value)
+    $b = [BitConverter]::GetBytes($Value)
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($b) }
+    $Hasher.AppendData($b)
+}
+
+function Write-RmsFpFrameBytes {
+    param([System.Security.Cryptography.IncrementalHash]$Hasher, [byte]$Tag, [byte[]]$Bytes)
+    $Hasher.AppendData([byte[]]@($Tag))
+    Write-RmsFpBeInt64 -Hasher $Hasher -Value ([int64]$Bytes.LongLength)
+    if ($Bytes.Length -gt 0) { $Hasher.AppendData($Bytes) }
+}
+
+function Write-RmsFpFrameUtf8 {
+    param([System.Security.Cryptography.IncrementalHash]$Hasher, [byte]$Tag, [string]$Text)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    Write-RmsFpFrameBytes -Hasher $Hasher -Tag $Tag -Bytes $bytes
+}
+
+function Get-RmsTableFingerprint {
+    param(
+        [Parameter(Mandatory = $true)][System.Data.SqlClient.SqlConnection]$Connection,
+        [Parameter(Mandatory = $true)][string]$TableName
+    )
+
+    if ($TableName -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+        throw "ABORT: Invalid table identifier '$TableName'."
+    }
+    $escTable = $TableName.Replace(']', ']]')
+
+    # Load exact ordered column metadata (column_id ASC)
+    $columns = @()
+    $colCmd = $Connection.CreateCommand()
+    try {
+        $colCmd.CommandText = @"
+SELECT c.column_id, c.name, tp.name AS sql_type, c.max_length, c.precision, c.scale, c.is_nullable
+FROM sys.tables t
+JOIN sys.columns c ON c.object_id = t.object_id
+JOIN sys.types tp ON tp.user_type_id = c.user_type_id
+WHERE t.schema_id = SCHEMA_ID(N'dbo') AND t.name = @tbl
+ORDER BY c.column_id ASC;
+"@
+        $null = $colCmd.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128)
+        $colCmd.Parameters['@tbl'].Value = $TableName
+        $r = $colCmd.ExecuteReader()
+        try {
+            while ($r.Read()) {
+                $columns += [PSCustomObject]@{
+                    ColumnId   = $r.GetInt32(0)
+                    Name       = $r.GetString(1)
+                    SqlType    = $r.GetString(2).ToLowerInvariant()
+                    MaxLength  = $r.GetInt16(3)
+                    Precision  = $r.GetByte(4)
+                    Scale      = $r.GetByte(5)
+                    IsNullable = $r.GetBoolean(6)
+                }
+            }
+        }
+        finally { $r.Dispose() }
+    }
+    finally { $colCmd.Dispose() }
+
+    if ($columns.Count -eq 0) {
+        throw "ABORT: No columns found for dbo.$TableName."
+    }
+
+    # Load exact ordered primary-key columns (key_ordinal ASC)
+    $pkColumns  = @()
+    $pkOrdinals = [System.Collections.Generic.HashSet[int]]::new()
+    $pkCmd = $Connection.CreateCommand()
+    try {
+        $pkCmd.CommandText = @"
+SELECT ic.key_ordinal, c.name
+FROM sys.tables t
+JOIN sys.indexes i ON i.object_id = t.object_id AND i.is_primary_key = 1
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+WHERE t.schema_id = SCHEMA_ID(N'dbo') AND t.name = @tbl
+ORDER BY ic.key_ordinal ASC;
+"@
+        $null = $pkCmd.Parameters.Add('@tbl', [System.Data.SqlDbType]::NVarChar, 128)
+        $pkCmd.Parameters['@tbl'].Value = $TableName
+        $r = $pkCmd.ExecuteReader()
+        try {
+            while ($r.Read()) {
+                $ord = [int]$r.GetByte(0)
+                if (-not $pkOrdinals.Add($ord)) {
+                    throw "ABORT: Duplicate primary-key ordinal $ord detected on dbo.$TableName."
+                }
+                $pkColumns += $r.GetString(1)
+            }
+        }
+        finally { $r.Dispose() }
+    }
+    finally { $pkCmd.Dispose() }
+
+    if ($pkColumns.Count -eq 0) {
+        throw "ABORT: Primary-key metadata missing for dbo.$TableName; deterministic unique row ordering cannot be established."
+    }
+
+    # Fail closed on any unsupported SQL data type (no silent omission or weak fallback)
+    $supportedTypes = @(
+        'int', 'bigint', 'smallint', 'tinyint', 'bit',
+        'nvarchar', 'varchar', 'nchar', 'char',
+        'varbinary', 'binary',
+        'uniqueidentifier',
+        'datetime2', 'date', 'datetime', 'datetimeoffset',
+        'decimal', 'numeric'
+    )
+    foreach ($col in $columns) {
+        if ($col.SqlType -notin $supportedTypes) {
+            throw "ABORT: Unsupported SQL data type '$($col.SqlType)' on dbo.$TableName.$($col.Name). Refusing weak fallback."
+        }
+    }
+
+    $inv          = [System.Globalization.CultureInfo]::InvariantCulture
+    $dataHasher   = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    $schemaHasher = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    $streamBuf    = New-Object byte[] 65536
+    [int64]$rowCount = 0
+
+    try {
+        Write-RmsFpFrameUtf8 -Hasher $dataHasher   -Tag 0x01 -Text $script:RmsFingerprintVersion
+        Write-RmsFpFrameUtf8 -Hasher $schemaHasher -Tag 0x01 -Text $script:RmsFingerprintVersion
+        Write-RmsFpFrameUtf8 -Hasher $dataHasher   -Tag 0x02 -Text "dbo.$TableName"
+        Write-RmsFpFrameUtf8 -Hasher $schemaHasher -Tag 0x02 -Text "dbo.$TableName"
+        Write-RmsFpBeInt32   -Hasher $dataHasher   -Value $columns.Count
+        Write-RmsFpBeInt32   -Hasher $schemaHasher -Value $columns.Count
+
+        foreach ($col in $columns) {
+            $colDesc = [string]::Format($inv, '{0}|{1}|{2}|{3}|{4}|{5}',
+                $col.Name, $col.SqlType, $col.MaxLength, $col.Precision, $col.Scale, $(if ($col.IsNullable) { '1' } else { '0' }))
+            Write-RmsFpFrameUtf8 -Hasher $dataHasher   -Tag 0x04 -Text $colDesc
+            Write-RmsFpFrameUtf8 -Hasher $schemaHasher -Tag 0x04 -Text $colDesc
+        }
+        Write-RmsFpFrameUtf8 -Hasher $dataHasher   -Tag 0x05 -Text ($pkColumns -join ',')
+        Write-RmsFpFrameUtf8 -Hasher $schemaHasher -Tag 0x05 -Text ($pkColumns -join ',')
+
+        $selectList  = ($columns   | ForEach-Object { '[' + $_.Name.Replace(']', ']]') + ']' }) -join ', '
+        $orderByList = ($pkColumns | ForEach-Object { '[' + $_.Replace(']', ']]') + '] ASC' }) -join ', '
+
+        $dataCmd = $Connection.CreateCommand()
+        try {
+            $dataCmd.CommandText    = "SELECT $selectList FROM [dbo].[$escTable] ORDER BY $orderByList;"
+            $dataCmd.CommandTimeout = 120
+            $reader = $dataCmd.ExecuteReader([System.Data.CommandBehavior]::SequentialAccess)
+            try {
+                while ($reader.Read()) {
+                    $rowCount++
+                    $dataHasher.AppendData([byte[]]@(0x10))
+                    for ($i = 0; $i -lt $columns.Count; $i++) {
+                        $col = $columns[$i]
+                        if ($reader.IsDBNull($i)) {
+                            Write-RmsFpFrameUtf8 -Hasher $dataHasher -Tag 0x20 -Text $col.SqlType
+                            continue
+                        }
+                        switch ($col.SqlType) {
+                            'int' {
+                                $dataHasher.AppendData([byte[]]@(0x31))
+                                Write-RmsFpBeInt32 -Hasher $dataHasher -Value $reader.GetInt32($i)
+                            }
+                            'bigint' {
+                                $dataHasher.AppendData([byte[]]@(0x32))
+                                Write-RmsFpBeInt64 -Hasher $dataHasher -Value $reader.GetInt64($i)
+                            }
+                            'smallint' {
+                                $dataHasher.AppendData([byte[]]@(0x33))
+                                Write-RmsFpBeInt16 -Hasher $dataHasher -Value $reader.GetInt16($i)
+                            }
+                            'tinyint' {
+                                $dataHasher.AppendData([byte[]]@(0x34, $reader.GetByte($i)))
+                            }
+                            'bit' {
+                                $bVal = if ($reader.GetBoolean($i)) { [byte]1 } else { [byte]0 }
+                                $dataHasher.AppendData([byte[]]@(0x35, $bVal))
+                            }
+                            'nvarchar' { Write-RmsFpFrameUtf8 -Hasher $dataHasher -Tag 0x41 -Text $reader.GetString($i) }
+                            'varchar'  { Write-RmsFpFrameUtf8 -Hasher $dataHasher -Tag 0x42 -Text $reader.GetString($i) }
+                            'nchar'    { Write-RmsFpFrameUtf8 -Hasher $dataHasher -Tag 0x43 -Text $reader.GetString($i) }
+                            'char'     { Write-RmsFpFrameUtf8 -Hasher $dataHasher -Tag 0x44 -Text $reader.GetString($i) }
+                            { $_ -in @('varbinary', 'binary') } {
+                                $binTag = if ($_ -eq 'varbinary') { [byte]0x51 } else { [byte]0x52 }
+                                $dataHasher.AppendData([byte[]]@($binTag))
+                                [int64]$offset = 0
+                                while ($true) {
+                                    $bytesRead = [int]$reader.GetBytes($i, $offset, $streamBuf, 0, $streamBuf.Length)
+                                    if ($bytesRead -le 0) { break }
+                                    Write-RmsFpBeInt32 -Hasher $dataHasher -Value $bytesRead
+                                    $dataHasher.AppendData($streamBuf, 0, $bytesRead)
+                                    $offset += $bytesRead
+                                }
+                                Write-RmsFpBeInt32 -Hasher $dataHasher -Value 0
+                            }
+                            'uniqueidentifier' {
+                                Write-RmsFpFrameBytes -Hasher $dataHasher -Tag 0x61 -Bytes ($reader.GetGuid($i).ToByteArray())
+                            }
+                            'datetime2' {
+                                $dataHasher.AppendData([byte[]]@(0x71))
+                                Write-RmsFpBeInt64 -Hasher $dataHasher -Value $reader.GetDateTime($i).Ticks
+                            }
+                            'date' {
+                                $dataHasher.AppendData([byte[]]@(0x72))
+                                Write-RmsFpBeInt64 -Hasher $dataHasher -Value $reader.GetDateTime($i).Ticks
+                            }
+                            'datetime' {
+                                $dataHasher.AppendData([byte[]]@(0x73))
+                                Write-RmsFpBeInt64 -Hasher $dataHasher -Value $reader.GetDateTime($i).Ticks
+                            }
+                            'datetimeoffset' {
+                                $dto = $reader.GetDateTimeOffset($i)
+                                $dataHasher.AppendData([byte[]]@(0x74))
+                                Write-RmsFpBeInt64 -Hasher $dataHasher -Value $dto.UtcTicks
+                                Write-RmsFpBeInt16 -Hasher $dataHasher -Value ([int16]$dto.Offset.TotalMinutes)
+                            }
+                            { $_ -in @('decimal', 'numeric') } {
+                                $decTag = if ($_ -eq 'decimal') { [byte]0x81 } else { [byte]0x82 }
+                                $sd     = $reader.GetSqlDecimal($i)
+                                $pos    = if ($sd.IsPositive) { [byte]1 } else { [byte]0 }
+                                $dataHasher.AppendData([byte[]]@($decTag, $sd.Precision, $sd.Scale, $pos))
+                                foreach ($word in $sd.Data) {
+                                    Write-RmsFpBeInt32 -Hasher $dataHasher -Value $word
+                                }
+                            }
+                            default {
+                                throw "ABORT: Unsupported SQL data type '$($col.SqlType)' on dbo.$TableName.$($col.Name)."
+                            }
+                        }
+                    }
+                    $dataHasher.AppendData([byte[]]@(0x11))
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+        finally { $dataCmd.Dispose() }
+
+        $dataHasher.AppendData([byte[]]@(0xFF))
+        Write-RmsFpBeInt64 -Hasher $dataHasher -Value $rowCount
+
+        $dataDigest   = ([BitConverter]::ToString($dataHasher.GetHashAndReset())).Replace('-', '').ToLowerInvariant()
+        $schemaDigest = ([BitConverter]::ToString($schemaHasher.GetHashAndReset())).Replace('-', '').ToLowerInvariant()
+
+        return [ordered]@{
+            RowCount      = $rowCount
+            Sha256        = $dataDigest
+            SchemaSha256  = $schemaDigest
+            ColumnCount   = $columns.Count
+            FormatVersion = $script:RmsFingerprintVersion
+        }
+    }
+    finally {
+        $dataHasher.Dispose()
+        $schemaHasher.Dispose()
+    }
+}
+
+function Get-RmsAllTableFingerprints {
+    param([Parameter(Mandatory = $true)][string]$ConnectionString)
+
+    $results = [ordered]@{}
+    $conn = New-Object System.Data.SqlClient.SqlConnection($ConnectionString)
+    try {
+        $conn.Open()
+        foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
+            if ($results.Contains($tbl)) { throw "ABORT: Duplicate table fingerprint key '$tbl'." }
+            $fp = Get-RmsTableFingerprint -Connection $conn -TableName $tbl
+            if ($fp.FormatVersion -ne $script:RmsFingerprintVersion) {
+                throw "ABORT: Fingerprint version mismatch for dbo.$tbl (expected '$($script:RmsFingerprintVersion)', got '$($fp.FormatVersion)')."
+            }
+            if ($fp.RowCount -lt 0) {
+                throw "ABORT: Invalid negative row count for dbo.$tbl ($($fp.RowCount))."
+            }
+            if ($fp.Sha256 -notmatch '^[0-9a-f]{64}$' -or $fp.SchemaSha256 -notmatch '^[0-9a-f]{64}$') {
+                throw "ABORT: Invalid SHA-256 digest format for dbo.$tbl."
+            }
+            $expectedColCount = $script:RmsExpectedTableColumns[$tbl]
+            if ($fp.ColumnCount -ne $expectedColCount) {
+                throw "ABORT: Column count mismatch for dbo.$tbl (expected $expectedColCount, got $($fp.ColumnCount))."
+            }
+            $results[$tbl] = $fp
+        }
+    }
+    finally {
+        if ($conn.State -ne 'Closed') { $conn.Close() }
+        $conn.Dispose()
+    }
+
+    if ($results.Count -ne $script:RmsExpectedTableColumns.Count) {
+        throw "ABORT: Expected $($script:RmsExpectedTableColumns.Count) table fingerprints, computed $($results.Count)."
+    }
+    return $results
+}
+
+function Save-VerifiedEvidenceFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [Parameter(Mandatory = $true)][string]$Content,
+        [switch]$ValidateAsJsonState
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Content)) {
+        throw "ABORT (FAIL CLOSED): Refusing to write empty evidence content to '$DestinationPath'."
+    }
+    $parentDir = Split-Path -Path $DestinationPath -Parent
+    if (-not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+        throw "ABORT (FAIL CLOSED): Evidence destination directory '$parentDir' does not exist."
+    }
+    if (Test-Path -LiteralPath $DestinationPath) {
+        throw "ABORT (FAIL CLOSED): Refusing to overwrite existing accepted evidence file '$DestinationPath'."
+    }
+
+    $tmpPath = "$DestinationPath.incomplete.tmp"
+    if (Test-Path -LiteralPath $tmpPath) {
+        throw "ABORT (FAIL CLOSED): Existing incomplete staging artifact '$tmpPath' detected. Inspect and resolve before proceeding."
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $Content, $utf8NoBom)
+    }
+    catch {
+        throw "ABORT (FAIL CLOSED): Failed writing staging evidence file '$tmpPath' ($($_.Exception.Message))."
+    }
+
+    if (-not (Test-Path -LiteralPath $tmpPath -PathType Leaf) -or (Get-Item -LiteralPath $tmpPath -ErrorAction Stop).Length -le 0) {
+        throw "ABORT (FAIL CLOSED): Staging evidence file '$tmpPath' is missing or 0 bytes."
+    }
+
+    $readBackTmp = [System.IO.File]::ReadAllText($tmpPath, $utf8NoBom)
+    if ($readBackTmp -ne $Content) {
+        throw "ABORT (FAIL CLOSED): Readback mismatch on staging evidence file '$tmpPath'; artifact left marked .incomplete.tmp and rejected."
+    }
+
+    if ($ValidateAsJsonState) {
+        try {
+            $parsed = $readBackTmp | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw "ABORT (FAIL CLOSED): JSON readback deserialization failed for '$tmpPath' ($($_.Exception.Message))."
+        }
+        if ($parsed.FingerprintVersion -ne $script:RmsFingerprintVersion) {
+            throw "ABORT (FAIL CLOSED): JSON readback FingerprintVersion mismatch in '$tmpPath'."
+        }
+        if ($null -eq $parsed.Meta -or $null -eq $parsed.Metrics -or $null -eq $parsed.Tables -or $null -eq $parsed.Sequences -or $null -eq $parsed.Ident) {
+            throw "ABORT (FAIL CLOSED): JSON readback missing required top-level state section(s) in '$tmpPath'."
+        }
+        foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
+            $tObj = $parsed.Tables.$tbl
+            if ($null -eq $tObj -or [int64]$tObj.RowCount -lt 0 -or ([string]$tObj.Sha256) -notmatch '^[0-9a-f]{64}$' -or ([string]$tObj.FormatVersion) -ne $script:RmsFingerprintVersion) {
+                throw "ABORT (FAIL CLOSED): JSON readback failed table fingerprint validation for '$tbl' in '$tmpPath'."
+            }
+        }
+        if ($null -eq $parsed.Sequences.RMS_EmployeeIdSequence -or $null -eq $parsed.Sequences.RMS_TransactionIdSequence -or $null -eq $parsed.Ident.Statuses) {
+            throw "ABORT (FAIL CLOSED): JSON readback missing required sequence or Statuses identity values in '$tmpPath'."
+        }
+    }
+
+    Move-Item -LiteralPath $tmpPath -Destination $DestinationPath -ErrorAction Stop
+
+    if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf) -or (Get-Item -LiteralPath $DestinationPath -ErrorAction Stop).Length -le 0) {
+        throw "ABORT (FAIL CLOSED): Finalized evidence file '$DestinationPath' is missing or 0 bytes after rename."
+    }
+    $readBackFinal = [System.IO.File]::ReadAllText($DestinationPath, $utf8NoBom)
+    if ($readBackFinal -ne $Content) {
+        throw "ABORT (FAIL CLOSED): Post-rename readback verification failed for '$DestinationPath'."
+    }
 }
 
 $runTs        = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -378,15 +808,6 @@ UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FR
 UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
 UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
 UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
-UNION ALL SELECT N'TABLE|AuthSessions|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.AuthSessions
-UNION ALL SELECT N'TABLE|EmployeeLevels|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.EmployeeLevels
-UNION ALL SELECT N'TABLE|Employees|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Employees
-UNION ALL SELECT N'TABLE|LoginAttempts|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.LoginAttempts
-UNION ALL SELECT N'TABLE|MedicalDocuments|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.MedicalDocuments
-UNION ALL SELECT N'TABLE|RequestDecisionAudit|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.RequestDecisionAudit
-UNION ALL SELECT N'TABLE|Statuses|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Statuses
-UNION ALL SELECT N'TABLE|Transactions|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Transactions
-UNION ALL SELECT N'TABLE|TransactionTypes|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.TransactionTypes
 UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
 UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
 "@
@@ -395,20 +816,21 @@ $preOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -h -1 -W -Q $preQuery 
 $sqlExit = $LASTEXITCODE
 if ($sqlExit -ne 0) {
     $preOut | ForEach-Object { Write-Host $_ }
-    throw "ABORT: Stage C pre-adoption snapshot sqlcmd failed (exit code $sqlExit). Baseline log was NOT written."
+    throw "ABORT: Stage C pre-adoption snapshot sqlcmd failed (exit code $sqlExit). Baseline evidence was NOT written."
 }
 
 $preLines = @($preOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
 if ($preLines.Count -eq 0) {
-    throw "ABORT: Stage C pre-adoption snapshot returned empty output. Baseline log was NOT written."
+    throw "ABORT: Stage C pre-adoption snapshot returned empty output. Baseline evidence was NOT written."
 }
 
-$preState = @{
-    Meta      = @{}
-    Metrics   = @{}
-    Tables    = @{}
-    Sequences = @{}
-    Ident     = @{}
+$preState = [ordered]@{
+    FingerprintVersion = $script:RmsFingerprintVersion
+    Meta               = [ordered]@{}
+    Metrics            = [ordered]@{}
+    Tables             = [ordered]@{}
+    Sequences          = [ordered]@{}
+    Ident              = [ordered]@{}
 }
 
 foreach ($line in $preLines) {
@@ -416,44 +838,41 @@ foreach ($line in $preLines) {
     switch ($p[0]) {
         'META' {
             if ($p.Count -ne 3 -or [string]::IsNullOrWhiteSpace($p[1]) -or [string]::IsNullOrWhiteSpace($p[2])) {
-                throw "ABORT: Stage C malformed META record '$line'. Baseline log was NOT written."
+                throw "ABORT: Stage C malformed META record '$line'."
             }
-            if ($preState.Meta.ContainsKey($p[1])) { throw "ABORT: Stage C duplicate META key '$($p[1])'." }
+            if ($preState.Meta.Contains($p[1])) { throw "ABORT: Stage C duplicate META key '$($p[1])'." }
             $preState.Meta[$p[1]] = $p[2]
         }
         'METRIC' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
-                throw "ABORT: Stage C malformed METRIC record '$line'. Baseline log was NOT written."
+                throw "ABORT: Stage C malformed METRIC record '$line'."
             }
-            if ($preState.Metrics.ContainsKey($p[1])) { throw "ABORT: Stage C duplicate METRIC key '$($p[1])'." }
+            if ($preState.Metrics.Contains($p[1])) { throw "ABORT: Stage C duplicate METRIC key '$($p[1])'." }
             $preState.Metrics[$p[1]] = [int]$p[2]
-        }
-        'TABLE' {
-            if ($p.Count -ne 4 -or $p[2] -notmatch '^\d+$' -or ($p[3] -ne 'NULL' -and $p[3] -notmatch '^-?\d+$')) {
-                throw "ABORT: Stage C malformed TABLE record '$line'. Baseline log was NOT written."
-            }
-            if ($preState.Tables.ContainsKey($p[1])) { throw "ABORT: Stage C duplicate TABLE key '$($p[1])'." }
-            $preState.Tables[$p[1]] = @{ Count = [int]$p[2]; Checksum = $p[3] }
         }
         'SEQ' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
-                throw "ABORT: Stage C malformed SEQ record '$line'. Baseline log was NOT written."
+                throw "ABORT: Stage C malformed SEQ record '$line'."
             }
-            if ($preState.Sequences.ContainsKey($p[1])) { throw "ABORT: Stage C duplicate SEQ key '$($p[1])'." }
+            if ($preState.Sequences.Contains($p[1])) { throw "ABORT: Stage C duplicate SEQ key '$($p[1])'." }
             $preState.Sequences[$p[1]] = [long]$p[2]
         }
         'IDENT' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
-                throw "ABORT: Stage C malformed IDENT record '$line'. Baseline log was NOT written."
+                throw "ABORT: Stage C malformed IDENT record '$line'."
             }
-            if ($preState.Ident.ContainsKey($p[1])) { throw "ABORT: Stage C duplicate IDENT key '$($p[1])'." }
+            if ($preState.Ident.Contains($p[1])) { throw "ABORT: Stage C duplicate IDENT key '$($p[1])'." }
             $preState.Ident[$p[1]] = [long]$p[2]
         }
         default {
-            throw "ABORT: Stage C unexpected SQL output line '$line'. Baseline log was NOT written."
+            throw "ABORT: Stage C unexpected SQL output line '$line'."
         }
     }
 }
+
+# Compute streaming RMS-FP-v1 SHA-256 fingerprints across all 9 tables (read-only connection)
+$fpConnString = "Server=(localdb)\MSSQLLocalDB;Database=RMS;Integrated Security=True;ApplicationIntent=ReadOnly;Pooling=false;"
+$preState.Tables = Get-RmsAllTableFingerprints -ConnectionString $fpConnString
 
 $preFailures = @()
 if ([string]::IsNullOrWhiteSpace($preState.Meta['CapturedUtc'])) { $preFailures += "Missing META.CapturedUtc" }
@@ -470,7 +889,7 @@ $expectedPreMetrics = [ordered]@{
     ConvergedEmpIndexes       = 0
 }
 foreach ($k in $expectedPreMetrics.Keys) {
-    if (-not $preState.Metrics.ContainsKey($k)) {
+    if (-not $preState.Metrics.Contains($k)) {
         $preFailures += "Missing METRIC.$k"
     }
     elseif ($preState.Metrics[$k] -ne $expectedPreMetrics[$k]) {
@@ -478,22 +897,18 @@ foreach ($k in $expectedPreMetrics.Keys) {
     }
 }
 
-$expectedTables = @(
-    'AuthSessions', 'EmployeeLevels', 'Employees', 'LoginAttempts', 'MedicalDocuments',
-    'RequestDecisionAudit', 'Statuses', 'Transactions', 'TransactionTypes'
-)
-foreach ($tbl in $expectedTables) {
-    if (-not $preState.Tables.ContainsKey($tbl)) {
-        $preFailures += "Missing TABLE.$tbl row-count/checksum record"
+foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
+    if (-not $preState.Tables.Contains($tbl)) {
+        $preFailures += "Missing TABLE.$tbl fingerprint record"
     }
 }
-if ($preState.Tables.Count -ne $expectedTables.Count) {
-    $preFailures += "Expected $($expectedTables.Count) table records, got $($preState.Tables.Count)"
+if ($preState.Tables.Count -ne $script:RmsExpectedTableColumns.Count) {
+    $preFailures += "Expected $($script:RmsExpectedTableColumns.Count) table fingerprints, got $($preState.Tables.Count)"
 }
 
 $expectedSequences = @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')
 foreach ($seq in $expectedSequences) {
-    if (-not $preState.Sequences.ContainsKey($seq)) {
+    if (-not $preState.Sequences.Contains($seq)) {
         $preFailures += "Missing SEQ.$seq"
     }
 }
@@ -501,25 +916,33 @@ if ($preState.Sequences.Count -ne $expectedSequences.Count) {
     $preFailures += "Expected $($expectedSequences.Count) sequence records, got $($preState.Sequences.Count)"
 }
 
-if (-not $preState.Ident.ContainsKey('Statuses')) {
+if (-not $preState.Ident.Contains('Statuses')) {
     $preFailures += "Missing IDENT.Statuses"
 }
 
 if ($preFailures.Count -gt 0) {
     Write-Host "Stage C assertion failures:" -ForegroundColor Red
     $preFailures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
-    throw "ABORT: Stage C pre-adoption state validation failed ($($preFailures.Count) failure(s)). Baseline log was NOT written."
+    throw "ABORT: Stage C pre-adoption state validation failed ($($preFailures.Count) failure(s)). Baseline evidence was NOT written."
 }
 
-$preText = $preLines -join [Environment]::NewLine
-Set-Content -LiteralPath $preLog -Value $preText -Encoding UTF8
-$preState | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $preStatePath -Encoding UTF8
+$preTableLines = foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
+    $t = $preState.Tables[$tbl]
+    "TABLE|$tbl|$($t.RowCount)|$($t.FormatVersion)|$($t.ColumnCount)|$($t.Sha256)|$($t.SchemaSha256)"
+}
+$preText = (@("FP_VERSION|$($script:RmsFingerprintVersion)") + $preLines + $preTableLines) -join [Environment]::NewLine
+$preJson = $preState | ConvertTo-Json -Depth 6
+
+# Persist both evidence files via temp staging + readback + JSON deserialization verification
+Save-VerifiedEvidenceFile -DestinationPath $preLog       -Content $preText
+Save-VerifiedEvidenceFile -DestinationPath $preStatePath -Content $preJson -ValidateAsJsonState
+
 Write-Host $preText
-Write-Host "Stage C PASS: All pre-adoption assertions succeeded. Baseline saved to $preLog and $preStatePath." -ForegroundColor Green
+Write-Host "Stage C PASS: All pre-adoption assertions and RMS-FP-v1 SHA-256 fingerprints succeeded; evidence files written and readback-verified ($preLog, $preStatePath)." -ForegroundColor Green
 ```
 
-- **Expected output:** `sqlcmd` exits `0`, every structured assertion passes (`ONLINE`, `MULTI_USER`, `EFHistory = NULL`, `UserTables = 9`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 0`, all 9 tables, both sequences `RMS_EmployeeIdSequence` and `RMS_TransactionIdSequence`, and `Statuses` identity), and both `$preLog` and `$preStatePath` are written.
-- **Abort condition:** Non-zero `sqlcmd` exit code, empty/malformed record, wrong working directory or missing `outputs/`, or any failed assertion. **Baseline files are not written; abort and investigate before Stage D.**
+- **Expected output:** `sqlcmd` exits `0`, every structured assertion passes (`ONLINE`, `MULTI_USER`, `EFHistory = NULL`, `UserTables = 9`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 0`), all 9 tables produce valid 64-hex `RMS-FP-v1` SHA-256 data and schema fingerprints covering all 57 columns, both sequences (`RMS_EmployeeIdSequence`, `RMS_TransactionIdSequence`) and `Statuses` identity are captured, and both `$preLog` and `$preStatePath` pass atomic staging + readback + JSON validation.
+- **Abort condition:** Non-zero `sqlcmd` exit code, unsupported SQL column type, missing/duplicate primary-key metadata, empty/malformed record, wrong working directory or missing `outputs/`, any failed assertion, or any file-write/readback/JSON validation failure. **Accepted baseline files are not finalized; abort and investigate before Stage D.**
 
 ### Stage D — Create a Fresh `COPY_ONLY, CHECKSUM` Backup & Independent Off-Project Copy
 
@@ -1039,27 +1462,60 @@ Stage J enforces **two mandatory, complementary verification layers** while main
      - `1`: Structural verification errors (`VERIFY_CONVERGED_SCHEMA FAIL: ...` on stderr) or database connection/verification error (`VERIFY_CONVERGED_SCHEMA ERROR: ...` on stderr).
      - `2`: Invalid or contradictory CLI arguments (`VERIFY_CONVERGED_SCHEMA FAILED: ...` on stderr; mutually exclusive with `--apply-migrations`, `--adopt-existing-baseline`, `--allow-disposable-database`, `--provision-initial-hr`, `--seed-demo-data`, or any extra argument).
    - **Explicit target configuration required:** Because `--verify-converged-schema` verifies whichever database `ConnectionStrings:DefaultConnection` resolves to, Stage J explicitly configures and validates `ConnectionStrings__DefaultConnection` for `(localdb)\MSSQLLocalDB`, `Database=RMS`, Windows Integrated Security (`Trusted_Connection=True`), and aborts if the target points to any disposable `RMS_EF_Test_*` or non-`RMS` database.
-2. **SQL-level data preservation & state parity verification:**
-   - Captures the structured post-adoption SQL snapshot and programmatically asserts `ONLINE`, `MULTI_USER`, exact 2 `__EFMigrationsHistory` rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, and 100% pre/post equality against Stage C (`$preState`) across all 9 table counts/checksums, both sequence `current_value`s, and `Statuses` identity.
+2. **SQL-level data preservation & `RMS-FP-v1` SHA-256 fingerprint verification:**
+   - Captures the structured post-adoption SQL snapshot and computes streaming `RMS-FP-v1` SHA-256 table fingerprints using the exact same `Get-RmsAllTableFingerprints` implementation defined in Stage C.
+   - Programmatically asserts `ONLINE`, `MULTI_USER`, exact 2 `__EFMigrationsHistory` rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, and exact match against Stage C (`$preState`) across all 9 table row counts, `RMS-FP-v1` SHA-256 data fingerprints, column counts, schema fingerprints, both sequence `current_value`s, and `Statuses` identity.
+   - Persists `$postLog` using the same fail-closed `Save-VerifiedEvidenceFile` helper (temp staging `.incomplete.tmp`, refuse overwrite, non-zero check, exact UTF-8 readback verification, atomic `Move-Item`, post-rename readback).
 
 ```powershell
-# 1. Confirm prerequisite session variables, repository root, outputs directory, and explicit RMS connection target
+# 1. Confirm prerequisite session variables, Stage C helper functions, repository root, outputs directory, and explicit RMS connection target
 if ([string]::IsNullOrWhiteSpace($runTs)) {
     throw "ABORT: `$runTs is not set in this PowerShell session. Run Stage C in this same session (or explicitly set `$runTs and reload `$preStatePath) before Stage J."
 }
+if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $null -eq (Get-Command -Name 'Save-VerifiedEvidenceFile' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $script:RmsFingerprintVersion -ne 'RMS-FP-v1' -or
+    $null -eq $script:RmsExpectedTableColumns) {
+    throw "ABORT (FAIL CLOSED): Stage C RMS-FP-v1 fingerprinting and evidence-persistence functions are not loaded in this session. Execute Stage C in this same PowerShell session before Stage J."
+}
 if ($null -eq $preState) {
     if (-not [string]::IsNullOrWhiteSpace($preStatePath) -and (Test-Path -LiteralPath $preStatePath -PathType Leaf)) {
-        $loaded   = Get-Content -LiteralPath $preStatePath -Raw | ConvertFrom-Json
-        $preState = @{ Meta = @{}; Metrics = @{}; Tables = @{}; Sequences = @{}; Ident = @{} }
-        $loaded.Meta.PSObject.Properties      | ForEach-Object { $preState.Meta[$_.Name] = $_.Value }
+        $loaded = Get-Content -LiteralPath $preStatePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($loaded.FingerprintVersion -ne $script:RmsFingerprintVersion) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath FingerprintVersion '$($loaded.FingerprintVersion)' does not match expected '$($script:RmsFingerprintVersion)'."
+        }
+        $preState = [ordered]@{
+            FingerprintVersion = [string]$loaded.FingerprintVersion
+            Meta               = [ordered]@{}
+            Metrics            = [ordered]@{}
+            Tables             = [ordered]@{}
+            Sequences          = [ordered]@{}
+            Ident              = [ordered]@{}
+        }
+        $loaded.Meta.PSObject.Properties      | ForEach-Object { $preState.Meta[$_.Name] = [string]$_.Value }
         $loaded.Metrics.PSObject.Properties   | ForEach-Object { $preState.Metrics[$_.Name] = [int]$_.Value }
-        $loaded.Tables.PSObject.Properties    | ForEach-Object { $preState.Tables[$_.Name] = @{ Count = [int]$_.Value.Count; Checksum = [string]$_.Value.Checksum } }
+        $loaded.Tables.PSObject.Properties    | ForEach-Object {
+            $tVal = $_.Value
+            if ($null -eq $tVal -or [string]$tVal.FormatVersion -ne $script:RmsFingerprintVersion -or [string]$tVal.Sha256 -notmatch '^[0-9a-f]{64}$' -or [string]$tVal.SchemaSha256 -notmatch '^[0-9a-f]{64}$') {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath contains invalid RMS-FP-v1 fingerprint metadata for table '$($_.Name)'."
+            }
+            $preState.Tables[$_.Name] = [ordered]@{
+                FormatVersion = [string]$tVal.FormatVersion
+                RowCount      = [int64]$tVal.RowCount
+                ColumnCount   = [int]$tVal.ColumnCount
+                Sha256        = [string]$tVal.Sha256
+                SchemaSha256  = [string]$tVal.SchemaSha256
+            }
+        }
         $loaded.Sequences.PSObject.Properties | ForEach-Object { $preState.Sequences[$_.Name] = [long]$_.Value }
         $loaded.Ident.PSObject.Properties     | ForEach-Object { $preState.Ident[$_.Name] = [long]$_.Value }
     }
     else {
         throw "ABORT: Stage C `$preState (and `$preStatePath) is unavailable. Cannot perform structured pre/post comparison."
     }
+}
+if ($preState.FingerprintVersion -ne $script:RmsFingerprintVersion) {
+    throw "ABORT (FAIL CLOSED): In-memory `$preState.FingerprintVersion '$($preState.FingerprintVersion)' does not match '$($script:RmsFingerprintVersion)'."
 }
 
 $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
@@ -1116,7 +1572,7 @@ if ($structText -notmatch 'VERIFY_CONVERGED_SCHEMA PASS') {
 }
 Write-Host "Layer 1/2 PASS: Full structural verification (RmsSchemaVerifier.VerifyConvergedAsync) passed with 0 errors." -ForegroundColor Green
 
-# 3. Capture SQL post-adoption snapshot (data counts, checksums, sequences, identity, constraints, triggers, history)
+# 3. Capture SQL post-adoption metrics and compute streaming RMS-FP-v1 SHA-256 fingerprints across all 9 tables
 $postQuery = @"
 SET NOCOUNT ON;
 SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
@@ -1128,15 +1584,6 @@ UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FR
 UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
 UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
 UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
-UNION ALL SELECT N'TABLE|AuthSessions|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.AuthSessions
-UNION ALL SELECT N'TABLE|EmployeeLevels|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.EmployeeLevels
-UNION ALL SELECT N'TABLE|Employees|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Employees
-UNION ALL SELECT N'TABLE|LoginAttempts|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.LoginAttempts
-UNION ALL SELECT N'TABLE|MedicalDocuments|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.MedicalDocuments
-UNION ALL SELECT N'TABLE|RequestDecisionAudit|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.RequestDecisionAudit
-UNION ALL SELECT N'TABLE|Statuses|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Statuses
-UNION ALL SELECT N'TABLE|Transactions|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.Transactions
-UNION ALL SELECT N'TABLE|TransactionTypes|' + CAST(COUNT(*) AS nvarchar(30)) + N'|' + ISNULL(CAST(CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS nvarchar(30)), N'NULL') FROM dbo.TransactionTypes
 UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
 UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
 "@
@@ -1153,14 +1600,15 @@ if ($postLines.Count -eq 0) {
     throw "ABORT: Stage J post-adoption verification returned empty output. Post-adoption log was NOT written."
 }
 
-# 4. Validate all Stage C/J metric, row-count, checksum, sequence, identity, and migration-history assertions
-$postState = @{
-    Meta      = @{}
-    History   = @()
-    Metrics   = @{}
-    Tables    = @{}
-    Sequences = @{}
-    Ident     = @{}
+# 4. Validate all Stage C/J metric, row-count, RMS-FP-v1 SHA-256 fingerprint, sequence, identity, and migration-history assertions
+$postState = [ordered]@{
+    FingerprintVersion = $script:RmsFingerprintVersion
+    Meta               = [ordered]@{}
+    History            = @()
+    Metrics            = [ordered]@{}
+    Tables             = [ordered]@{}
+    Sequences          = [ordered]@{}
+    Ident              = [ordered]@{}
 }
 
 foreach ($line in $postLines) {
@@ -1168,7 +1616,7 @@ foreach ($line in $postLines) {
     switch ($p[0]) {
         'META' {
             if ($p.Count -ne 3) { throw "ABORT: Stage J malformed META record '$line'." }
-            if ($postState.Meta.ContainsKey($p[1])) { throw "ABORT: Stage J duplicate META key '$($p[1])'." }
+            if ($postState.Meta.Contains($p[1])) { throw "ABORT: Stage J duplicate META key '$($p[1])'." }
             $postState.Meta[$p[1]] = $p[2]
         }
         'HIST' {
@@ -1177,24 +1625,17 @@ foreach ($line in $postLines) {
         }
         'METRIC' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') { throw "ABORT: Stage J malformed METRIC record '$line'." }
-            if ($postState.Metrics.ContainsKey($p[1])) { throw "ABORT: Stage J duplicate METRIC key '$($p[1])'." }
+            if ($postState.Metrics.Contains($p[1])) { throw "ABORT: Stage J duplicate METRIC key '$($p[1])'." }
             $postState.Metrics[$p[1]] = [int]$p[2]
-        }
-        'TABLE' {
-            if ($p.Count -ne 4 -or $p[2] -notmatch '^\d+$' -or ($p[3] -ne 'NULL' -and $p[3] -notmatch '^-?\d+$')) {
-                throw "ABORT: Stage J malformed TABLE record '$line'."
-            }
-            if ($postState.Tables.ContainsKey($p[1])) { throw "ABORT: Stage J duplicate TABLE key '$($p[1])'." }
-            $postState.Tables[$p[1]] = @{ Count = [int]$p[2]; Checksum = $p[3] }
         }
         'SEQ' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') { throw "ABORT: Stage J malformed SEQ record '$line'." }
-            if ($postState.Sequences.ContainsKey($p[1])) { throw "ABORT: Stage J duplicate SEQ key '$($p[1])'." }
+            if ($postState.Sequences.Contains($p[1])) { throw "ABORT: Stage J duplicate SEQ key '$($p[1])'." }
             $postState.Sequences[$p[1]] = [long]$p[2]
         }
         'IDENT' {
             if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') { throw "ABORT: Stage J malformed IDENT record '$line'." }
-            if ($postState.Ident.ContainsKey($p[1])) { throw "ABORT: Stage J duplicate IDENT key '$($p[1])'." }
+            if ($postState.Ident.Contains($p[1])) { throw "ABORT: Stage J duplicate IDENT key '$($p[1])'." }
             $postState.Ident[$p[1]] = [long]$p[2]
         }
         default {
@@ -1202,6 +1643,9 @@ foreach ($line in $postLines) {
         }
     }
 }
+
+$fpConnString     = "Server=(localdb)\MSSQLLocalDB;Database=RMS;Integrated Security=True;ApplicationIntent=ReadOnly;Pooling=false;"
+$postState.Tables = Get-RmsAllTableFingerprints -ConnectionString $fpConnString
 
 $postFailures = @()
 if ($postState.Meta['DatabaseState'] -ne 'ONLINE')  { $postFailures += "Expected DatabaseState=ONLINE, got '$($postState.Meta['DatabaseState'])'" }
@@ -1225,7 +1669,7 @@ $expectedPostMetrics = [ordered]@{
     ConvergedEmpIndexes       = 2
 }
 foreach ($k in $expectedPostMetrics.Keys) {
-    if (-not $postState.Metrics.ContainsKey($k)) {
+    if (-not $postState.Metrics.Contains($k)) {
         $postFailures += "Missing METRIC.$k"
     }
     elseif ($postState.Metrics[$k] -ne $expectedPostMetrics[$k]) {
@@ -1234,25 +1678,34 @@ foreach ($k in $expectedPostMetrics.Keys) {
 }
 
 foreach ($tbl in @($preState.Tables.Keys | Sort-Object)) {
-    if (-not $postState.Tables.ContainsKey($tbl)) {
-        $postFailures += "Missing post-adoption TABLE.$tbl record"
+    if (-not $postState.Tables.Contains($tbl)) {
+        $postFailures += "Missing post-adoption TABLE.$tbl fingerprint record"
         continue
     }
     $preT  = $preState.Tables[$tbl]
     $postT = $postState.Tables[$tbl]
-    if ($postT.Count -ne $preT.Count) {
-        $postFailures += "TABLE.$tbl row count changed: pre=$($preT.Count), post=$($postT.Count)"
+    if ($postT.FormatVersion -ne $preT.FormatVersion -or $postT.FormatVersion -ne $script:RmsFingerprintVersion) {
+        $postFailures += "TABLE.$tbl fingerprint format version mismatch: pre=$($preT.FormatVersion), post=$($postT.FormatVersion)"
     }
-    if ($postT.Checksum -ne $preT.Checksum) {
-        $postFailures += "TABLE.$tbl checksum changed: pre=$($preT.Checksum), post=$($postT.Checksum)"
+    if ($postT.ColumnCount -ne $preT.ColumnCount) {
+        $postFailures += "TABLE.$tbl column count changed: pre=$($preT.ColumnCount), post=$($postT.ColumnCount)"
+    }
+    if ($postT.SchemaSha256 -ne $preT.SchemaSha256) {
+        $postFailures += "TABLE.$tbl schema fingerprint changed: pre=$($preT.SchemaSha256), post=$($postT.SchemaSha256)"
+    }
+    if ($postT.RowCount -ne $preT.RowCount) {
+        $postFailures += "TABLE.$tbl row count changed: pre=$($preT.RowCount), post=$($postT.RowCount)"
+    }
+    if ($postT.Sha256 -ne $preT.Sha256) {
+        $postFailures += "TABLE.$tbl SHA-256 fingerprint changed: pre=$($preT.Sha256), post=$($postT.Sha256)"
     }
 }
 if ($postState.Tables.Count -ne $preState.Tables.Count) {
-    $postFailures += "Table record count mismatch: pre=$($preState.Tables.Count), post=$($postState.Tables.Count)"
+    $postFailures += "Table fingerprint count mismatch: pre=$($preState.Tables.Count), post=$($postState.Tables.Count)"
 }
 
 foreach ($seq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
-    if (-not $postState.Sequences.ContainsKey($seq)) {
+    if (-not $postState.Sequences.Contains($seq)) {
         $postFailures += "Missing post-adoption SEQ.$seq"
     }
     elseif ($postState.Sequences[$seq] -ne $preState.Sequences[$seq]) {
@@ -1263,7 +1716,7 @@ if ($postState.Sequences.Count -ne $preState.Sequences.Count) {
     $postFailures += "Sequence count mismatch: pre=$($preState.Sequences.Count), post=$($postState.Sequences.Count)"
 }
 
-if (-not $postState.Ident.ContainsKey('Statuses')) {
+if (-not $postState.Ident.Contains('Statuses')) {
     $postFailures += "Missing post-adoption IDENT.Statuses"
 }
 elseif ($postState.Ident['Statuses'] -ne $preState.Ident['Statuses']) {
@@ -1273,32 +1726,63 @@ elseif ($postState.Ident['Statuses'] -ne $preState.Ident['Statuses']) {
 if ($postFailures.Count -gt 0) {
     Write-Host "Stage J pre/post comparison failures:" -ForegroundColor Red
     $postFailures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
-    throw "ABORT: Stage J SQL post-adoption verification failed ($($postFailures.Count) discrepancy/discrepancies). Post-adoption log was NOT written. Do NOT reopen writes; execute Section 2 Recovery Plan."
+    throw "ABORT: Stage J SQL/fingerprint post-adoption verification failed ($($postFailures.Count) discrepancy/discrepancies). Post-adoption log was NOT written. Do NOT reopen writes; execute Section 2 Recovery Plan."
 }
 
-# 5. Write accepted post-adoption log ONLY after BOTH structural verification and SQL assertions succeed
-$postText = @(
-    "STRUCTURAL_VERIFIER|TARGET=$($csb.DataSource)/$($csb.InitialCatalog)|EXIT=$structExit|RESULT=VERIFY_CONVERGED_SCHEMA PASS"
-) + $postLines -join [Environment]::NewLine
-Set-Content -LiteralPath $postLog -Value $postText -Encoding UTF8
-Write-Host $postText
-Write-Host "Layer 2/2 PASS: SQL-level metrics and pre/post data/sequence/identity parity verified." -ForegroundColor Green
+# 5. Persist accepted post-adoption log via temp staging + exact UTF-8 readback + atomic rename ONLY after both layers succeed
+$postTableLines = foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
+    $t = $postState.Tables[$tbl]
+    "TABLE|$tbl|$($t.RowCount)|$($t.FormatVersion)|$($t.ColumnCount)|$($t.Sha256)|$($t.SchemaSha256)"
+}
+$postText = (@(
+    "STRUCTURAL_VERIFIER|TARGET=$($csb.DataSource)/$($csb.InitialCatalog)|EXIT=$structExit|RESULT=VERIFY_CONVERGED_SCHEMA PASS",
+    "FP_VERSION|$($script:RmsFingerprintVersion)"
+) + $postLines + $postTableLines) -join [Environment]::NewLine
 
-# 6. Overall Stage J PASS only after both mandatory layers succeed
-Write-Host "Stage J PASS: Both full structural verification (RmsSchemaVerifier.VerifyConvergedAsync) and SQL-level pre/post data verification passed. Log saved to $postLog." -ForegroundColor Green
+Save-VerifiedEvidenceFile -DestinationPath $postLog -Content $postText
+Write-Host $postText
+Write-Host "Layer 2/2 PASS: All expected row counts, sequences, identity values, and versioned SHA-256 table fingerprints (RMS-FP-v1) matched between the pre- and post-adoption snapshots." -ForegroundColor Green
+
+# 6. Overall Stage J PASS only after both mandatory layers and verified evidence persistence succeed
+Write-Host "Stage J PASS: Full structural verification (RmsSchemaVerifier.VerifyConvergedAsync), SQL metrics, and RMS-FP-v1 SHA-256 pre/post table fingerprint comparisons all matched; post-adoption log written and readback-verified ($postLog)." -ForegroundColor Green
 ```
 
 - **Expected output:**
   - Read-only structural verifier (`dotnet run --project RMS-BACKEND -- --verify-converged-schema` against `(localdb)\MSSQLLocalDB` / `Database=RMS`) exits `0` and emits `VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).`
-  - Every SQL programmatic assertion passes (`ONLINE`, `MULTI_USER`, exact 2 history rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, 100% pre/post equality on all 9 table counts/checksums, both sequences, and `Statuses` identity).
-  - `$postLog` is written and green `Stage J PASS` prints only after both layers succeed.
-- **Abort condition:** Wrong repository root or invalid connection target, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, missing `$preState`, non-zero `sqlcmd` exit code, malformed output, or any metric/history/table/sequence/identity discrepancy. **Post-adoption log is not written; do not reopen writes; execute Section 2 Recovery Plan.**
+  - Every SQL and `RMS-FP-v1` programmatic assertion passes (`ONLINE`, `MULTI_USER`, exact 2 history rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`; all 9 table row counts, `RMS-FP-v1` SHA-256 data fingerprints, column counts, and schema fingerprints match Stage C; both sequences and `Statuses` identity match Stage C).
+  - `$postLog` passes atomic staging, non-zero check, exact UTF-8 readback, atomic rename, and post-rename readback, and green `Stage J PASS` prints only after both layers and evidence persistence succeed.
+- **Abort condition:** Wrong repository root or invalid connection target, missing Stage C helper functions or `$preState`, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, non-zero `sqlcmd` exit code, unsupported SQL column type, malformed output, any metric/history/table/fingerprint/sequence/identity discrepancy, or any evidence-file write/readback failure. **Post-adoption log is not finalized; do not reopen writes; execute Section 2 Recovery Plan.**
 
-### Stage K — Run Application Smoke Tests
+### Stage K — Run Application Smoke Tests (Strictly Read-Only vs. Write-Producing Auth Separation)
 
-1. Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping external user traffic in maintenance mode, and confirm clean startup with zero EF/SQL exceptions.
-2. Verify core read paths (authentication login/me, employee listing, leave balances, transaction history) against the converged database without introducing unwanted test data.
-3. Confirm the full isolated automated suites remain green (`dotnet test RMS-BACKEND.Tests/RMS-BACKEND.Tests.csproj` and `npm test` in `FrontEnd/`).
+Keep external user traffic in **maintenance mode** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), Stage K separates strictly read-only checks from authentication operations that write to SQL Server.
+
+#### Phase K.1 — Strictly Read-Only Smoke Tests (Zero Database Writes)
+
+1. **Application host startup:** Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping maintenance mode enabled, and confirm clean startup with zero EF Core or SQL Server exceptions.
+2. **Unauthenticated read-only endpoint check (Development):** Request `GET /swagger/v1/swagger.json` and confirm HTTP `200` (verifies HTTP pipeline without executing any database writes; `Program.cs` has no write-producing request-audit middleware).
+3. **Authenticated read-only endpoint checks (ONLY if a pre-existing approved test Bearer session token already exists):**
+   - `BearerSessionHandler.HandleAuthenticateAsync` queries `dbo.AuthSessions` with `AsNoTracking()` and performs **zero database writes**.
+   - **Do NOT call `POST /api/auth/login` during Phase K.1.** Only if a pre-existing, non-revoked, approved test Bearer token is already available, verify read-only `GET` endpoints against the converged database:
+     - `GET /api/auth/me` (read-only session + employee lookup)
+     - `GET /api/employees` (HR role; read-only employee listing)
+     - `GET /api/leavebalance/my-balance` and `GET /api/leavebalance/all` (HR/Board; read-only leave balances)
+     - `GET /api/transactions/my-requests` and `GET /api/transactions/all` (HR/Board; read-only transaction history)
+4. **Isolated automated test suites:** Confirm the full automated suites remain green (`dotnet test RMS-BACKEND.Tests/RMS-BACKEND.Tests.csproj` — targets uniquely named disposable `RMS_EF_Test_*` databases only — and `npm test` in `FrontEnd/`).
+
+#### Phase K.2 — Optional Write-Producing Authentication Smoke Test (Explicitly Modifies Database)
+
+> **WARNING — NOT READ-ONLY:** The following authentication endpoints write to the primary `RMS` database:
+> - `POST /api/auth/login` writes (`INSERT`/`UPDATE`) to `dbo.LoginAttempts` via `LoginAttemptGuard.TryAcquireAsync`; on successful login it deletes the attempt row via `ClearAsync` and `INSERT`s a new session row into `dbo.AuthSessions` via `SessionService.IssueAsync`; on failed login it leaves an incremented attempt/lockout row in `dbo.LoginAttempts`.
+> - `POST /api/auth/logout` `UPDATE`s `RevokedUtc` on the session row in `dbo.AuthSessions` via `SessionService.RevokeAsync`.
+> - `POST /api/auth/change-password` `UPDATE`s `dbo.Employees.Password` and revokes active `dbo.AuthSessions` rows (**PROHIBITED during smoke tests**).
+
+If the change record authorizes a live authentication smoke test:
+
+1. **Run ONLY after Stage J has completely passed and `$postLog` has been verified and finalized.** Any `POST /api/auth/login` or `POST /api/auth/logout` call modifies `dbo.AuthSessions` (and potentially `dbo.LoginAttempts`), so Stage J's `RMS-FP-v1` fingerprint comparison against Stage C must already be closed before Phase K.2 begins.
+2. **Use ONLY a dedicated, pre-approved test account** (never a real employee's live credentials). If no dedicated approved test account exists, **skip Phase K.2** and note in the change record that interactive login verification is deferred to post-maintenance validation.
+3. Call `POST /api/auth/login` with the dedicated test account, optionally verify the read-only `GET` endpoints listed in Phase K.1 using the returned Bearer token, and then call `POST /api/auth/logout` to cleanly revoke the test session.
+4. **Do NOT execute ad-hoc/unplanned SQL `DELETE` cleanup** against `dbo.AuthSessions` or `dbo.LoginAttempts` to erase smoke-test rows. Record the Phase K.2 test account identifier, timestamps, and resulting `AuthSessions` / `LoginAttempts` write activity in the change record **separately** from the Stage C / Stage J pre/post data-preservation evidence.
 
 ### Stage L — Exit Maintenance Mode & Archive Evidence
 
@@ -1533,5 +2017,5 @@ finally {
 
 3. **Verify the restored `RMS` database:**
    - Confirm final output reported `ONLINE|MULTI_USER|0`.
-   - Re-run the Stage C pre-adoption assertion script and confirm `EFHistory = NULL`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, and 100% parity with the original Stage C baseline (`$preLog`).
-4. **Reopen the application:** Start `RMS-BACKEND`, confirm clean startup and smoke-test core read endpoints, exit maintenance mode, and log the rollback outcome and root cause before scheduling any retry.
+   - Re-run the Stage C pre-adoption assertion script and confirm `EFHistory = NULL`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, and exact match across all 9 table row counts, versioned SHA-256 table fingerprints (`RMS-FP-v1`), schema fingerprints, sequences, and `Statuses` identity against the original Stage C baseline (`$preLog` / `$preStatePath`).
+4. **Reopen the application:** Start `RMS-BACKEND`, confirm clean startup and run Stage K smoke checks (Phase K.1 strictly read-only, plus optional Phase K.2 if authorized), exit maintenance mode, and log the rollback outcome and root cause before scheduling any retry.
