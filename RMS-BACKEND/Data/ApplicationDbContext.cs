@@ -30,6 +30,14 @@ namespace RMS_BACKEND.Data
                 entity.HasKey(e => e.Id);
                 entity.Property(e => e.Id).ValueGeneratedNever();
                 entity.HasIndex(e => e.Code).IsUnique();
+                entity.Property(e => e.EmployeeRole).HasDefaultValue(EmployeeRole.Employee);
+                entity.Property(e => e.IsDeleted).HasDefaultValue(false);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_RMS_Employees_ManagerNotSelf", "[ManagerId] IS NULL OR [ManagerId] <> [Id]");
+                    t.HasCheckConstraint("CK_RMS_Employees_Role", "[EmployeeRole] IN (0,1)");
+                    t.HasCheckConstraint("CK_RMS_Employees_PasswordNotEmpty", "LEN(LTRIM(RTRIM([Password]))) > 0");
+                });
 
                 entity.HasOne(e => e.EmployeeLevel)
                     .WithMany(el => el.Employees)
@@ -67,6 +75,11 @@ namespace RMS_BACKEND.Data
             {
                 entity.HasKey(t => t.Id);
                 entity.Property(t => t.Id).ValueGeneratedNever();
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_RMS_TransactionTypes_Unit", "[Unit] > 0");
+                    t.HasCheckConstraint("CK_RMS_TransactionTypes_Sign", "[Sign] IN (-1,0,1)");
+                });
             });
 
             // Transaction Configuration
@@ -75,6 +88,15 @@ namespace RMS_BACKEND.Data
                 entity.ToTable(tb => tb.UseSqlOutputClause(false));
                 entity.HasKey(t => t.Id);
                 entity.Property(t => t.Id).ValueGeneratedNever();
+                entity.Property(t => t.LeaveRationale).HasMaxLength(500);
+                entity.ToTable(t => t.HasCheckConstraint("CK_RMS_Transactions_Dates", "[EndDate] >= [StartDate]"));
+                entity.HasIndex(t => new { t.EmployeeId, t.StartDate, t.EndDate })
+                    .HasDatabaseName("IX_RMS_Transactions_Employee_Dates")
+                    .IncludeProperties(t => t.StatusID);
+                entity.HasIndex(t => new { t.StatusID, t.StartDate })
+                    .HasDatabaseName("IX_RMS_Transactions_Status_Start")
+                    .IncludeProperties(t => new { t.EmployeeId, t.EndDate });
+                entity.Property(t => t.CreationDate).HasDefaultValueSql("GETDATE()");
 
                 entity.HasOne(t => t.Employee)
                     .WithMany(e => e.Transactions)
@@ -102,7 +124,10 @@ namespace RMS_BACKEND.Data
                 entity.HasKey(s => s.Id);
                 entity.Property(s => s.Id).ValueGeneratedNever();
                 entity.Property(s => s.TokenHash).HasColumnType("varbinary(32)");
-                entity.HasIndex(s => s.TokenHash).IsUnique();
+                entity.HasIndex(s => s.TokenHash).IsUnique().HasDatabaseName("UX_AuthSessions_TokenHash");
+                entity.HasIndex(s => new { s.EmployeeId, s.ExpiresUtc })
+                    .HasDatabaseName("IX_AuthSessions_EmployeeId_ExpiresUtc");
+                entity.ToTable(t => t.HasCheckConstraint("CK_AuthSessions_Expiry", "[ExpiresUtc] > [CreatedUtc]"));
                 entity.HasOne(s => s.Employee).WithMany().HasForeignKey(s => s.EmployeeId)
                     .OnDelete(DeleteBehavior.Restrict);
             });
@@ -114,6 +139,11 @@ namespace RMS_BACKEND.Data
                 entity.Property(d => d.Sha256).HasColumnType("varbinary(32)");
                 entity.Property(d => d.Content).HasColumnType("varbinary(max)");
                 entity.HasIndex(d => d.TransactionId);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_MedicalDocuments_Size", "[SizeBytes] > 0 AND [SizeBytes] <= 10485760");
+                    t.HasCheckConstraint("CK_MedicalDocuments_ContentSize", "DATALENGTH([Content])=[SizeBytes]");
+                });
                 entity.HasOne(d => d.Transaction).WithMany()
                     .HasForeignKey(d => d.TransactionId).OnDelete(DeleteBehavior.Restrict);
                 entity.HasOne(d => d.UploadedByEmployee).WithMany()
@@ -125,6 +155,13 @@ namespace RMS_BACKEND.Data
                 entity.HasKey(a => a.Id);
                 entity.Property(a => a.Id).ValueGeneratedNever();
                 entity.HasIndex(a => a.TransactionId);
+                entity.HasIndex(a => new { a.TransactionId, a.OccurredUtc })
+                    .HasDatabaseName("IX_RequestDecisionAudit_TransactionId");
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_RequestDecisionAudit_Action", "[Action] IN (N'Approve', N'Reject')");
+                    t.HasCheckConstraint("CK_RequestDecisionAudit_Transition", "[FromStatusId] <> [ToStatusId]");
+                });
                 entity.HasOne<Transaction>().WithMany().HasForeignKey(a => a.TransactionId)
                     .OnDelete(DeleteBehavior.Restrict);
                 entity.HasOne<Employee>().WithMany().HasForeignKey(a => a.ActorEmployeeId)

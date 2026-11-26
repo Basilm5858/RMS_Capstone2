@@ -81,6 +81,14 @@ if (args.Contains("--seed-demo-data", StringComparer.Ordinal))
     return;
 }
 
+if (args.Contains("--apply-migrations", StringComparer.Ordinal))
+{
+    await RmsMigrationRunner.RunAsync(app.Services,
+        args.Contains("--adopt-existing-baseline", StringComparer.Ordinal),
+        args.Contains("--allow-disposable-database", StringComparer.Ordinal));
+    return;
+}
+
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {

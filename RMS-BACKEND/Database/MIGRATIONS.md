@@ -1,6 +1,34 @@
 # RMS database changes
 
-The populated `RMS` database on `(localdb)\MSSQLLocalDB` is the compatibility baseline. The backend does not alter the database when it starts. Run `001_baseline_validation.sql` before starting it or before applying any later migration. This script is read-only and intentionally does not add a `__EFMigrationsHistory` row: no EF migration has yet been applied to this existing database.
+The populated `RMS` database on `(localdb)\MSSQLLocalDB` is the compatibility baseline. The backend does not alter the database when it starts. The EF chain begins at `20261125205907_InitialRmsSchema`; its `Up` creates the complete fresh schema, lookup rows, SQL Server sequences, constraints, indexes, and triggers. It is **never** run against the populated RMS database.
+
+## EF baseline adoption review gate
+
+The 2026-11-25 pre-adoption `COPY_ONLY, CHECKSUM` backup is `outputs/RMS_pre_ef_baseline_20261125_225528.bak`. Before any history write, review that backup, the inventory recorded in this sprint (nine tables, two sequences, five enabled triggers, no computed columns, three defaults, and the expected indexes), and the following adoption rule:
+
+1. `--apply-migrations` is development-only and accepts only integrated-security `(localdb)\MSSQLLocalDB`, catalog `RMS`, with no SQL login or attached database file.
+2. If RMS exists without `__EFMigrationsHistory`, it refuses to migrate. It only proceeds with the explicit `--adopt-existing-baseline` flag.
+3. Adoption performs a read-only verifier for tables, SQL Server triggers, sequences, computed columns, defaults, indexes, response-message width, and leave policy. A mismatch aborts without history changes.
+4. Only after a clean verifier does it create `__EFMigrationsHistory` and insert the initial migration row in one transaction. It does not execute the initial migration `Up`.
+5. Later normal `--apply-migrations` calls require that exact baseline row, then apply only future migrations.
+
+Use these commands only after the review gate is accepted:
+
+```powershell
+# Fresh empty LocalDB RMS: creates the database through the one EF migration chain.
+dotnet run --project RMS-BACKEND -- --apply-migrations
+
+# Existing RMS: verifier first, then records only the baseline history row.
+dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
+```
+
+`UseSqlOutputClause(false)` is explicitly configured for the three trigger-backed EF entities (`Employees`, `Statuses`, and `Transactions`), so EF does not generate incompatible SQL Server `OUTPUT` statements. The migration baseline preserves the trigger behavior; it does not turn off generated values or bypass triggers.
+
+The `--allow-disposable-database` switch exists solely for isolated validation databases whose names start with `RMS_EF_Test_`; it does not broaden the production/adoption target. Never use it for an original RMS database.
+
+## Rollback policy
+
+`Down` for the initial migration drops tables, sequences, triggers, and business data. It is only suitable for a disposable, newly created database. Do **not** call `database update 0` against a database containing RMS records. Prefer a new forward corrective migration. If recovery requires a rollback after a destructive or data-changing release, restore a verified backup to an isolated database first, review the data gap, then obtain explicit approval before replacing any live database.
 
 Before a schema/data migration, take a `COPY_ONLY` backup with `CHECKSUM`, note employee/transaction counts and key relationships, and verify the backup. The pre-repair backup is stored outside OneDrive at `C:/Users/workstation/AppData/Local/RMS-Repair-Backups/RMS_20261004_pre_repair.bak`; `RESTORE VERIFYONLY WITH CHECKSUM` succeeded. That check validates backup readability, **not** a complete restore. A restore drill needs an isolated authorized database, which is outside the current `RMS`-only test authorization.
 
