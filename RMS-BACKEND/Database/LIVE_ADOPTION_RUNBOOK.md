@@ -42,75 +42,148 @@ Execute all commands from the repository root (`C:\Users\basil\Downloads\RMS\RMS
 ### Stage A — Enable Maintenance Mode & Stop All Application Write Processes
 
 1. Enable maintenance mode (block incoming user/API writes at the reverse proxy, frontend gateway, or host configuration) and announce the maintenance window.
-2. Stop all running `RMS-BACKEND` API host instances, RMS background workers, RMS scheduled jobs, and any RMS frontend dev proxies sending writes to `RMS`.
-3. Inspect running processes by **executable path and command line** (`Win32_Process`) so only RMS hosts/workers are treated as blockers and unrelated `.NET` (`dotnet.exe`) applications on the machine are **not** falsely flagged:
+2. Stop all running `RMS-BACKEND` API host instances, known RMS background workers/schedulers, and any RMS frontend development proxy (`vite` / dev server) sending writes to `RMS`.
+3. Inspect running processes using **exact executable and command-line patterns** (`Win32_Process`), distinguishing:
+   - **Blockers:** `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, and `Known RMS Frontend Dev Proxy`.
+   - **Non-blocking (informational only):** Unrelated PowerShell, Node.js, `.NET`, build/test/EF CLI (`dotnet build`, `dotnet test`, `dotnet restore`, `dotnet ef`, MSBuild, VBCSCompiler, testhost), and IDE/editor helper processes—even if their working directory or arguments reference the repository path.
+   - **Fail-closed safety rule:** If `Win32_Process` enumeration fails, access is denied, or `ExecutablePath`/`CommandLine` metadata cannot be inspected for any candidate process, Stage A **aborts immediately**. Never treat an incomplete process scan as zero RMS blockers.
 
 ```powershell
-$repoRoot = "C:\Users\basil\Downloads\RMS\RMS"
-$candidates = Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -in @('RMS-BACKEND.exe', 'dotnet.exe', 'node.exe', 'pwsh.exe', 'powershell.exe')
+$repoRoot    = "C:\Users\basil\Downloads\RMS\RMS"
+$backendRoot = Join-Path $repoRoot "RMS-BACKEND"
+$frontRoot   = Join-Path $repoRoot "FrontEnd"
+
+try {
+    $allProcs = Get-CimInstance -ClassName Win32_Process -ErrorAction Stop
+}
+catch {
+    throw "ABORT (FAIL CLOSED): Win32_Process enumeration failed ($($_.Exception.Message)). Do NOT assume zero RMS writers; run from an elevated Administrator PowerShell session and retry Stage A."
 }
 
-$rmsBlockers = @()
-$unrelatedDotnet = @()
+$watchedExeNames = @('RMS-BACKEND.exe', 'dotnet.exe', 'node.exe', 'pwsh.exe', 'powershell.exe')
+$candidates = @($allProcs | Where-Object {
+    $_.ProcessId -ne $PID -and (
+        $_.Name -in $watchedExeNames -or
+        $_.Name -match '(?i)^RMS[-_.]?(Backend|Worker|Scheduler|Job|Sync)\.exe$'
+    )
+})
+
+$rmsBlockers   = @()
+$uninspectable = @()
+$nonBlocking   = @()
 
 foreach ($proc in $candidates) {
-    $exe = [string]$proc.ExecutablePath
-    $cmd = [string]$proc.CommandLine
+    $name = [string]$proc.Name
+    $exe  = [string]$proc.ExecutablePath
+    $cmd  = [string]$proc.CommandLine
 
-    # Ignore the current PowerShell shell running this diagnostic check
-    if ($proc.ProcessId -eq $PID) { continue }
+    # Fail closed if OS privilege boundaries hide executable/command-line metadata
+    if ([string]::IsNullOrWhiteSpace($exe) -or [string]::IsNullOrWhiteSpace($cmd)) {
+        $uninspectable += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $name
+            ExecutablePath = if ($exe) { $exe } else { '<ACCESS_DENIED_OR_EMPTY>' }
+            CommandLine    = if ($cmd) { $cmd } else { '<ACCESS_DENIED_OR_EMPTY>' }
+        }
+        continue
+    }
 
-    $isRmsBackendHost = ($proc.Name -ieq 'RMS-BACKEND.exe') -or
-        ($proc.Name -ieq 'dotnet.exe' -and ($cmd -match '(?i)(RMS-BACKEND(\.dll|\.csproj)?|RMS\.Api)' -or $exe -like "$repoRoot\RMS-BACKEND*" -or $cmd -like "*$repoRoot\RMS-BACKEND*"))
+    # 1. Explicitly exclude non-writing build, test, EF CLI, and IDE tooling processes
+    $isBuildTestEfOrIde =
+        ($name -ieq 'dotnet.exe' -and (
+            $cmd -match '(?i)\bdotnet(\.exe)?"?\s+(build|test|restore|ef|msbuild|vstest|format|tool|clean|pack|publish|nuget)\b' -or
+            $cmd -match '(?i)(MSBuild\.dll|VBCSCompiler\.dll|testhost(\.dll|\.exe)?|vstest\.console\.dll|OmniSharp|Microsoft\.CodeAnalysis\.LanguageServer)'
+        )) -or
+        ($name -ieq 'node.exe' -and (
+            $cmd -match '(?i)(tsserver\.js|eslint|prettier|vitest|jest|playwright|tsc(\.js)?|vscode|language-server)'
+        ))
 
-    $isRmsWorkerOrProxy = ($cmd -match '(?i)\bRMS[-_.]?(Worker|Job|Scheduler|Sync)\b') -or
-        ($exe -like "$repoRoot*") -or
-        ($cmd -like "*$repoRoot*")
+    if ($isBuildTestEfOrIde) {
+        $nonBlocking += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $name
+            Category       = 'Build / Test / EF CLI / IDE Tooling (Non-Blocking)'
+            ExecutablePath = $exe
+        }
+        continue
+    }
+
+    # 2. Exact classification of RMS application writers (BLOCKERS)
+    $isRmsBackendHost =
+        ($name -ieq 'RMS-BACKEND.exe') -or
+        ($name -ieq 'dotnet.exe' -and (
+            $cmd -match '(?i)(^|\s|"|\\)RMS-BACKEND\.dll("|\s|$)' -or
+            ($cmd -match '(?i)\bdotnet(\.exe)?"?\s+(run|watch)\b' -and $cmd -match '(?i)(--project\s+"?[^"]*RMS-BACKEND|RMS-BACKEND\.csproj)')
+        ))
+
+    $isRmsWorkerOrScheduler =
+        ($name -match '(?i)^RMS[-_.]?(Worker|Scheduler|Job|Sync)\.exe$') -or
+        ($name -ieq 'dotnet.exe' -and $cmd -match '(?i)(^|\s|"|\\)RMS[-_.]?(Worker|Scheduler|Job|Sync)\.dll("|\s|$)') -or
+        ($name -in @('pwsh.exe', 'powershell.exe') -and $cmd -match '(?i)\bRMS[-_.]?(Worker|Scheduler|Job|Sync)\.ps1\b')
+
+    $isRmsFrontendDevProxy =
+        ($name -ieq 'node.exe' -and
+         $cmd -like "*$frontRoot*" -and
+         $cmd -match '(?i)(vite(\.js)?|webpack-dev-server|react-scripts\s+start|next\s+dev|ng\s+serve|npm-cli\.js["\s]+run\s+dev)')
 
     if ($isRmsBackendHost) {
         $rmsBlockers += [PSCustomObject]@{
             ProcessId      = $proc.ProcessId
-            Name           = $proc.Name
+            Name           = $name
             Category       = 'RMS-BACKEND Host (BLOCKER)'
             ExecutablePath = $exe
             CommandLine    = $cmd
         }
     }
-    elseif ($isRmsWorkerOrProxy) {
+    elseif ($isRmsWorkerOrScheduler) {
         $rmsBlockers += [PSCustomObject]@{
             ProcessId      = $proc.ProcessId
-            Name           = $proc.Name
-            Category       = 'RMS Worker / Job / Dev Proxy (BLOCKER)'
+            Name           = $name
+            Category       = 'Known RMS Worker / Scheduler (BLOCKER)'
             ExecutablePath = $exe
             CommandLine    = $cmd
         }
     }
-    elseif ($proc.Name -ieq 'dotnet.exe') {
-        $unrelatedDotnet += [PSCustomObject]@{
+    elseif ($isRmsFrontendDevProxy) {
+        $rmsBlockers += [PSCustomObject]@{
             ProcessId      = $proc.ProcessId
-            Name           = $proc.Name
-            Category       = 'Unrelated .NET Process (Non-Blocking)'
+            Name           = $name
+            Category       = 'Known RMS Frontend Dev Proxy (BLOCKER)'
             ExecutablePath = $exe
             CommandLine    = $cmd
+        }
+    }
+    else {
+        $nonBlocking += [PSCustomObject]@{
+            ProcessId      = $proc.ProcessId
+            Name           = $name
+            Category       = "Unrelated $name Process (Non-Blocking)"
+            ExecutablePath = $exe
         }
     }
 }
 
-Write-Host "=== RMS Blocking Processes (MUST BE 0) ==="
+Write-Host "=== RMS Application Writer Blockers (MUST BE 0) ==="
 $rmsBlockers | Format-Table -AutoSize
 Write-Host "RMS blocker count: $($rmsBlockers.Count)"
 
-Write-Host "=== Unrelated .NET Processes (Informational Only - NOT RMS Blockers) ==="
-$unrelatedDotnet | Format-Table ProcessId, Name, Category, ExecutablePath -AutoSize
+Write-Host "=== Uninspectable Candidate Processes (MUST BE 0 - Fail Closed) ==="
+$uninspectable | Format-Table -AutoSize
+Write-Host "Uninspectable count: $($uninspectable.Count)"
 
+Write-Host "=== Non-Blocking Processes (Informational Only - NOT RMS Blockers) ==="
+$nonBlocking | Format-Table ProcessId, Name, Category, ExecutablePath -AutoSize
+
+if ($uninspectable.Count -gt 0) {
+    throw "ABORT (FAIL CLOSED): Could not inspect ExecutablePath/CommandLine for $($uninspectable.Count) process(es). Re-run from an elevated Administrator PowerShell session; never treat an incomplete process scan as zero RMS blockers."
+}
 if ($rmsBlockers.Count -gt 0) {
-    throw "ABORT: $($rmsBlockers.Count) RMS process(es) are still running. Stop all RMS hosts/workers and re-run Stage A."
+    throw "ABORT: $($rmsBlockers.Count) RMS application writer process(es) are still running. Stop all listed blockers and re-run Stage A."
 }
 ```
 
-- **Expected output:** `RMS blocker count: 0`. Any unrelated `dotnet.exe` processes for other applications are listed separately as non-blocking informational output only.
-- **Abort condition:** Any `RMS-BACKEND Host` or `RMS Worker / Job / Dev Proxy` process remains running or immediately restarts. **Abort before Stage B.**
+- **Expected output:** `RMS blocker count: 0` and `Uninspectable count: 0`. Unrelated PowerShell, Node.js, `.NET`, build/test/EF CLI, and IDE tooling processes are listed separately as non-blocking informational output only.
+- **Abort condition:** Any `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, or `Known RMS Frontend Dev Proxy` process remains running, **or** process enumeration/metadata inspection fails (`Uninspectable count > 0`). **Abort before Stage B.**
 
 ### Stage B — Verify Zero Active Application SQL Sessions
 
@@ -245,38 +318,78 @@ SELECT IDENT_CURRENT(N'dbo.Statuses') AS StatusesIdent;" | Tee-Object -FilePath 
 
 ### Stage D — Create a Fresh `COPY_ONLY, CHECKSUM` Backup & Independent Off-Project Copy
 
-Take a **brand-new** backup of the quiesced `RMS` database immediately prior to adoption, then copy it to a **second independent location outside the project directory—preferably on separate physical, removable, or network storage** (for example, `D:\RMS_Backups` or `\\backup-host\RMS_Backups`).
+Take a **brand-new** backup of the quiesced `RMS` database immediately prior to adoption, then copy it to a **real, operator-configured independent backup destination outside the project directory**:
+
+- **Preferred independent storage targets:**
+  1. An **external physical drive** (e.g., mounted USB/external SSD such as `E:\RMS_Backups`), or
+  2. **Network backup storage** (e.g., a dedicated UNC share such as `\\backup-host\RMS_Backups`).
+- **Important storage-independence rule:** A separate folder—or even a separate drive letter/partition—on the **same physical disk** as the repository and LocalDB data files is **not** equivalent to independent physical storage (a single physical disk failure, controller fault, or local volume corruption destroys both copies together). The script below verifies that the configured path is not a placeholder, resides outside the project directory, and checks physical disk independence (`DiskNumber`) for local drive letters (failing closed unless an operator explicitly approves a documented override).
 
 ```powershell
 $bakTs = Get-Date -Format 'yyyyMMdd_HHmmss'
 $primaryBak = Join-Path (Get-Location) "outputs\RMS_live_adoption_$bakTs.bak"
 
-# REQUIRED: Point $externalDir to a path OUTSIDE C:\Users\basil\Downloads\RMS\RMS,
-# preferably on a separate drive or network share (e.g. "D:\RMS_Backups").
-$externalDir = "D:\RMS_Backups"
-if (-not (Test-Path $externalDir)) {
-    throw "External backup directory does not exist: $externalDir. Mount separate storage or configure a valid off-project backup directory before proceeding."
+# REQUIRED: Replace the placeholder below with a REAL backup destination OUTSIDE the project directory.
+# Prefer an external physical drive (e.g. "E:\RMS_Backups") or network backup storage (e.g. "\\backup-host\RMS_Backups").
+$externalDir = "<REQUIRED_EXTERNAL_OR_NETWORK_BACKUP_DIR>"
+# Keep $false so a folder or partition on the same physical disk is rejected automatically.
+# Only set $true with explicit documented risk acceptance if no external drive or network share is available.
+$AllowSamePhysicalDiskOverride = $false
+
+if ([string]::IsNullOrWhiteSpace($externalDir) -or $externalDir -match '^<.*>$') {
+    throw "ABORT: Configure `$externalDir with a real external physical drive (e.g. E:\RMS_Backups) or network backup share (e.g. \\backup-host\RMS_Backups) before proceeding."
+}
+if (-not (Test-Path -LiteralPath $externalDir -PathType Container)) {
+    throw "ABORT: Configured external backup directory does not exist or is not reachable: '$externalDir'. Mount the external drive or connect network storage before proceeding."
 }
 
 $repoRoot = (Get-Location).Path.TrimEnd('\')
-$resolvedExternal = (Resolve-Path $externalDir).Path.TrimEnd('\')
+$resolvedExternal = (Resolve-Path -LiteralPath $externalDir).Path.TrimEnd('\')
 if ($resolvedExternal.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "ABORT: External backup path ($resolvedExternal) must be OUTSIDE the project directory ($repoRoot)."
 }
 
+# Verify physical storage independence (UNC network storage vs. local drive DiskNumber check)
+if ($resolvedExternal.StartsWith('\\')) {
+    Write-Host "Storage check: Network backup destination detected ($resolvedExternal)." -ForegroundColor Green
+}
+else {
+    $repoDriveLetter = ([System.IO.Path]::GetPathRoot($repoRoot)).TrimEnd(':\')
+    $extDriveLetter  = ([System.IO.Path]::GetPathRoot($resolvedExternal)).TrimEnd(':\')
+    try {
+        $repoDisk = (Get-Partition -DriveLetter $repoDriveLetter -ErrorAction Stop).DiskNumber
+        $extDisk  = (Get-Partition -DriveLetter $extDriveLetter -ErrorAction Stop).DiskNumber
+        if ($repoDisk -eq $extDisk) {
+            $msg = "Destination '$resolvedExternal' (Drive ${extDriveLetter}:) is on the SAME physical disk (Disk $extDisk) as the project/database volume (Drive ${repoDriveLetter}:). A separate folder or partition on the same physical disk is NOT equivalent to independent physical storage."
+            if (-not $AllowSamePhysicalDiskOverride) {
+                throw "ABORT: $msg Configure an external physical drive or network backup share, or document explicit risk acceptance before overriding."
+            }
+            Write-Warning "OVERRIDE ENABLED: $msg"
+        }
+        else {
+            Write-Host "Storage check: Separate physical disk confirmed (Repo Disk=$repoDisk, Backup Disk=$extDisk)." -ForegroundColor Green
+        }
+    }
+    catch {
+        if ($_.Exception.Message -like 'ABORT:*') { throw }
+        Write-Warning "Could not query physical DiskNumber via Get-Partition ($($_.Exception.Message)). Confirm manually that '$resolvedExternal' resides on an external physical drive or independent storage."
+    }
+}
+
 $secondaryBak = Join-Path $resolvedExternal "RMS_live_adoption_$bakTs.bak"
-if ((Test-Path $primaryBak) -or (Test-Path $secondaryBak)) {
+if ((Test-Path -LiteralPath $primaryBak) -or (Test-Path -LiteralPath $secondaryBak)) {
     throw "Backup target already exists. Generate a new timestamp."
 }
 
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "BACKUP DATABASE [RMS] TO DISK = N'$primaryBak' WITH COPY_ONLY, CHECKSUM, STATS = 10, DESCRIPTION = N'RMS fresh post-quiesce pre-live adoption backup ($bakTs)';"
+$sqlPrimaryBak = $primaryBak.Replace("'", "''")
+sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "BACKUP DATABASE [RMS] TO DISK = N'$sqlPrimaryBak' WITH COPY_ONLY, CHECKSUM, STATS = 10, DESCRIPTION = N'RMS fresh post-quiesce pre-live adoption backup ($bakTs)';"
 if ($LASTEXITCODE -ne 0) { throw "BACKUP DATABASE failed with exit code $LASTEXITCODE." }
 
-Copy-Item -Path $primaryBak -Destination $secondaryBak -ErrorAction Stop
+Copy-Item -LiteralPath $primaryBak -Destination $secondaryBak -ErrorAction Stop
 
-$hPrimary   = (Get-FileHash -Path $primaryBak -Algorithm SHA256).Hash
-$hSecondary = (Get-FileHash -Path $secondaryBak -Algorithm SHA256).Hash
-Get-Item $primaryBak, $secondaryBak | Select-Object FullName, Length, CreationTime
+$hPrimary   = (Get-FileHash -LiteralPath $primaryBak -Algorithm SHA256).Hash
+$hSecondary = (Get-FileHash -LiteralPath $secondaryBak -Algorithm SHA256).Hash
+Get-Item -LiteralPath $primaryBak, $secondaryBak | Select-Object FullName, Length, CreationTime
 Write-Output "Primary SHA256:   $hPrimary"
 Write-Output "Secondary SHA256: $hSecondary"
 if ($hPrimary -ne $hSecondary) {
@@ -285,10 +398,11 @@ if ($hPrimary -ne $hSecondary) {
 ```
 
 - **Expected output:**
+  - Storage independence check passes (`Separate physical disk confirmed` or `Network backup destination detected`).
   - `BACKUP DATABASE successfully processed ...` with exit code `0`.
   - Both `$primaryBak` and `$secondaryBak` exist with identical non-zero `Length` and identical `SHA256` hashes.
-  - `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS` (preferably on separate storage).
-- **Abort condition:** Non-zero `sqlcmd` exit code, missing or zero-byte file, `$secondaryBak` inside the project directory, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
+  - `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS` on independent external or network storage.
+- **Abort condition:** Unconfigured placeholder path, unreachable external directory, `$secondaryBak` inside the project directory, destination on the same physical disk (without explicit documented override), non-zero `sqlcmd` exit code, missing or zero-byte file, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
 
 ### Stage E — Verify Both Fresh Backups with `RESTORE VERIFYONLY WITH CHECKSUM`
 
