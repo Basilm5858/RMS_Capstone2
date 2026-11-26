@@ -1,3 +1,9 @@
+using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using RMS_BACKEND.Data;
 using Xunit;
 
@@ -5,6 +11,50 @@ namespace RMS_BACKEND.Tests;
 
 public class RmsMigrationRunnerTests
 {
+    private const string MasterConnectionString =
+        @"Server=(localdb)\MSSQLLocalDB;Database=master;Trusted_Connection=True;Encrypt=False;Pooling=False;";
+
+    private sealed class StubHostEnvironment(string environmentName) : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = environmentName;
+        public string ApplicationName { get; set; } = "RMS-BACKEND.Tests";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
+    private static ServiceProvider BuildServices(string connectionString, string environmentName = "Development")
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:DefaultConnection"] = connectionString
+            })
+            .Build();
+
+        var services = new ServiceCollection();
+        services.AddSingleton<IConfiguration>(config);
+        services.AddSingleton<IHostEnvironment>(new StubHostEnvironment(environmentName));
+        services.AddDbContext<ApplicationDbContext>(options => options.UseSqlServer(connectionString));
+        return services.BuildServiceProvider();
+    }
+
+    private static string NewDisposableDbName(string tag)
+    {
+        var name = $"RMS_EF_Test_Run_{tag}_{DateTime.UtcNow:yyyyMMddHHmmss}_{Guid.NewGuid().ToString("N")[..8]}";
+        IsolatedRmsDatabaseFixture.AssertSafeDisposableDatabaseName(name);
+        return name;
+    }
+
+    private static async Task CreateEmptyDatabaseAsync(string dbName)
+    {
+        IsolatedRmsDatabaseFixture.AssertSafeDisposableDatabaseName(dbName);
+        await using var master = new SqlConnection(MasterConnectionString);
+        await master.OpenAsync();
+        await using var cmd = master.CreateCommand();
+        cmd.CommandText = $"CREATE DATABASE [{dbName}];";
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     [Theory]
     [InlineData(@"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True", true)]
     [InlineData(@"Server=(localdb)\MSSQLLocalDB;Database=Other;Trusted_Connection=True", true)]
@@ -29,5 +79,143 @@ public class RmsMigrationRunnerTests
         const string disposable = @"Server=(localdb)\MSSQLLocalDB;Database=RMS_EF_Test_Validation;Trusted_Connection=True";
         Assert.Throws<InvalidOperationException>(() => RmsMigrationRunner.ValidateLocalDevelopmentTarget(disposable, true));
         RmsMigrationRunner.ValidateLocalDevelopmentTarget(disposable, true, allowDisposableDatabase: true);
+    }
+
+    [Trait("Category", "MigrationRunner")]
+    [Fact]
+    public async Task CaseA_NonExistent_database_initializes_fresh_and_refuses_adoption()
+    {
+        var dbName = NewDisposableDbName("CaseA");
+        var cs = IsolatedRmsDatabaseFixture.BuildLocalDbConnectionString(dbName);
+        await using var services = BuildServices(cs);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true));
+
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true);
+
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            Assert.Contains(RmsMigrationRunner.InitialMigrationId, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Empty(await RmsSchemaVerifier.VerifyAsync(db));
+        }
+        finally
+        {
+            await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
+        }
+    }
+
+    [Trait("Category", "MigrationRunner")]
+    [Fact]
+    public async Task CaseB_PreCreated_empty_database_initializes_fresh_and_refuses_adoption()
+    {
+        var dbName = NewDisposableDbName("CaseB");
+        await CreateEmptyDatabaseAsync(dbName);
+        var cs = IsolatedRmsDatabaseFixture.BuildLocalDbConnectionString(dbName);
+        await using var services = BuildServices(cs);
+        try
+        {
+            var adoptEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true));
+            Assert.Contains("empty", adoptEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true);
+
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            Assert.Contains(RmsMigrationRunner.InitialMigrationId, await db.Database.GetAppliedMigrationsAsync());
+            Assert.Empty(await RmsSchemaVerifier.VerifyAsync(db));
+        }
+        finally
+        {
+            await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
+        }
+    }
+
+    [Trait("Category", "MigrationRunner")]
+    [Fact]
+    public async Task CaseC_Existing_legacy_RMS_requires_explicit_adoption_skips_Up_and_is_idempotent()
+    {
+        var dbName = NewDisposableDbName("CaseC");
+        await CreateEmptyDatabaseAsync(dbName);
+        var cs = IsolatedRmsDatabaseFixture.BuildLocalDbConnectionString(dbName);
+        await using var services = BuildServices(cs);
+        try
+        {
+            // Initialize schema, then drop __EFMigrationsHistory to simulate an existing legacy RMS database.
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true);
+            using (var setupScope = services.CreateScope())
+            {
+                var setupDb = setupScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                await setupDb.Database.ExecuteSqlRawAsync("DROP TABLE dbo.__EFMigrationsHistory;");
+            }
+
+            // Normal --apply-migrations must fail closed without touching the database.
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true));
+
+            // Explicit --adopt-existing-baseline verifies schema and records history without re-running Up().
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true);
+
+            using (var verifyScope = services.CreateScope())
+            {
+                var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var applied = (await verifyDb.Database.GetAppliedMigrationsAsync()).ToList();
+                Assert.Single(applied, RmsMigrationRunner.InitialMigrationId);
+            }
+
+            // Second adoption must refuse cleanly.
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true));
+
+            // Subsequent normal --apply-migrations must succeed as a no-op.
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true);
+        }
+        finally
+        {
+            await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
+        }
+    }
+
+    [Trait("Category", "MigrationRunner")]
+    [Fact]
+    public async Task CaseD_Partially_initialized_or_unknown_database_fails_closed_without_modifying_history()
+    {
+        var dbName = NewDisposableDbName("CaseD");
+        await CreateEmptyDatabaseAsync(dbName);
+        var cs = IsolatedRmsDatabaseFixture.BuildLocalDbConnectionString(dbName);
+        await using (var conn = new SqlConnection(cs))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "CREATE TABLE dbo.UnknownLegacyTable (Id int NOT NULL PRIMARY KEY);";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await using var services = BuildServices(cs);
+        try
+        {
+            // Normal --apply-migrations fails closed
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true));
+
+            // Explicit adoption fails closed with structural verifier diagnostics (not SqlException!)
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true));
+            Assert.Contains("Baseline adoption refused", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("Unexpected table dbo.UnknownLegacyTable", ex.Message, StringComparison.Ordinal);
+
+            // Confirm __EFMigrationsHistory was NOT created
+            await using var checkConn = new SqlConnection(cs);
+            await checkConn.OpenAsync();
+            await using var checkCmd = checkConn.CreateCommand();
+            checkCmd.CommandText = "SELECT OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U');";
+            Assert.Equal(DBNull.Value, await checkCmd.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
+        }
     }
 }
