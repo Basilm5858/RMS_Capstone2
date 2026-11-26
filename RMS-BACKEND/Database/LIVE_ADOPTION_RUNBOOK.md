@@ -95,7 +95,7 @@ foreach ($proc in $candidates) {
             $cmd -match '(?i)(MSBuild\.dll|VBCSCompiler\.dll|testhost(\.dll|\.exe)?|vstest\.console\.dll|OmniSharp|Microsoft\.CodeAnalysis\.LanguageServer)'
         )) -or
         ($name -ieq 'node.exe' -and (
-            $cmd -match '(?i)(tsserver\.js|eslint|prettier|vitest|jest|playwright|tsc(\.js)?|vscode|language-server)'
+            $cmd -match '(?i)(tsserver\.js|eslint|prettier|vitest|jest|playwright|tsc(\.js)?|vscode|language-server|--test\b|\bvite(\.js)?"?\s+build\b)'
         ))
 
     if ($isBuildTestEfOrIde) {
@@ -113,18 +113,25 @@ foreach ($proc in $candidates) {
         ($name -ieq 'RMS-BACKEND.exe') -or
         ($name -ieq 'dotnet.exe' -and (
             $cmd -match '(?i)(^|\s|"|\\)RMS-BACKEND\.dll("|\s|$)' -or
-            ($cmd -match '(?i)\bdotnet(\.exe)?"?\s+(run|watch)\b' -and $cmd -match '(?i)(--project\s+"?[^"]*RMS-BACKEND|RMS-BACKEND\.csproj)')
+            ($cmd -match '(?i)\bdotnet(\.exe)?"?\s+(run|watch)\b' -and $cmd -match '(?i)((--project|-p)\s+"?[^"]*RMS-BACKEND|RMS-BACKEND\.csproj)')
         ))
 
     $isRmsWorkerOrScheduler =
         ($name -match '(?i)^RMS[-_.]?(Worker|Scheduler|Job|Sync)\.exe$') -or
-        ($name -ieq 'dotnet.exe' -and $cmd -match '(?i)(^|\s|"|\\)RMS[-_.]?(Worker|Scheduler|Job|Sync)\.dll("|\s|$)') -or
+        ($name -ieq 'dotnet.exe' -and (
+            $cmd -match '(?i)(^|\s|"|\\)RMS[-_.]?(Worker|Scheduler|Job|Sync)\.dll("|\s|$)' -or
+            ($cmd -match '(?i)\bdotnet(\.exe)?"?\s+(run|watch)\b' -and $cmd -match '(?i)RMS[-_.]?(Worker|Scheduler|Job|Sync)')
+        )) -or
         ($name -in @('pwsh.exe', 'powershell.exe') -and $cmd -match '(?i)\bRMS[-_.]?(Worker|Scheduler|Job|Sync)\.ps1\b')
 
+    # FrontEnd/package.json runs "dev": "vite" and "preview": "vite preview" (spawning node_modules\vite\bin\vite.js).
+    # Note: Win32_Process does not expose working directory, so a dev server launched with a relative path
+    # that omits "$frontRoot" may not match automatically; see the mandatory manual check below.
     $isRmsFrontendDevProxy =
         ($name -ieq 'node.exe' -and
          $cmd -like "*$frontRoot*" -and
-         $cmd -match '(?i)(vite(\.js)?|webpack-dev-server|react-scripts\s+start|next\s+dev|ng\s+serve|npm-cli\.js["\s]+run\s+dev)')
+         $cmd -notmatch '(?i)\bvite(\.js)?"?\s+build\b' -and
+         $cmd -match '(?i)(vite[\\/]bin[\\/]vite\.js|\bvite(\.js)?\b|npm-cli\.js["\s]+run\s+(dev|preview))')
 
     if ($isRmsBackendHost) {
         $rmsBlockers += [PSCustomObject]@{
@@ -182,7 +189,8 @@ if ($rmsBlockers.Count -gt 0) {
 }
 ```
 
-- **Expected output:** `RMS blocker count: 0` and `Uninspectable count: 0`. Unrelated PowerShell, Node.js, `.NET`, build/test/EF CLI, and IDE tooling processes are listed separately as non-blocking informational output only.
+- **Manual frontend / port verification (required because `Win32_Process` does not expose working directory):** Because `FrontEnd/package.json` launches Vite (`"dev": "vite"`, `"preview": "vite preview"`), a dev server started with a relative command line may not include `C:\Users\basil\Downloads\RMS\RMS\FrontEnd` in `CommandLine`. Automatic command-line matching is therefore **not** exhaustive for frontend dev servers. Before leaving Stage A, manually inspect listening Vite/API ports (`5173`, `4173`, `5000`, `5001`, `7000`-range backend ports) and any remaining `node.exe` processes (`Get-NetTCPConnection -State Listen -LocalPort 5173,4173 -ErrorAction SilentlyContinue`) to confirm no RMS frontend dev server or proxy is active.
+- **Expected output:** `RMS blocker count: 0`, `Uninspectable count: 0`, and manual port review confirms zero RMS frontend dev proxies. Unrelated PowerShell, Node.js, `.NET`, build/test/EF CLI, and IDE tooling processes are listed separately as non-blocking informational output only.
 - **Abort condition:** Any `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, or `Known RMS Frontend Dev Proxy` process remains running, **or** process enumeration/metadata inspection fails (`Uninspectable count > 0`). **Abort before Stage B.**
 
 ### Stage B — Verify Zero Active Application SQL Sessions
@@ -195,9 +203,14 @@ Confirm no external user SQL sessions are attached to `RMS`. The query runs from
 4. **User-session filter:** Joined to `sys.dm_exec_sessions` with `s.is_user_process = 1 AND s.session_id <> @@SPID` to capture all external user sessions while excluding SQL Server internal system threads and the current diagnostic connection.
 
 ```powershell
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -W -Q "
+$sessionQuery = @"
 SET NOCOUNT ON;
 DECLARE @TargetDbId int = DB_ID(N'RMS');
+IF @TargetDbId IS NULL
+BEGIN
+    RAISERROR(N'Database RMS was not found.', 16, 1);
+    RETURN;
+END;
 
 ;WITH TargetSessions AS (
     -- 1. Active requests executing against RMS
@@ -241,7 +254,23 @@ GROUP BY
     s.program_name,
     s.status,
     s.last_request_end_time
-ORDER BY s.session_id;"
+ORDER BY s.session_id;
+"@
+
+$sessionOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -h -1 -W -Q $sessionQuery 2>&1
+$sqlExit = $LASTEXITCODE
+if ($sqlExit -ne 0) {
+    $sessionOut | ForEach-Object { Write-Host $_ }
+    throw "ABORT (FAIL CLOSED): Stage B session-detection sqlcmd failed (exit code $sqlExit). Do NOT treat a failed or permission-denied DMV query as zero RMS sessions."
+}
+
+$sessionRows = @($sessionOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+if ($sessionRows.Count -gt 0) {
+    Write-Host "Detected external RMS SQL session(s):" -ForegroundColor Red
+    $sessionRows | ForEach-Object { Write-Host $_ }
+    throw "ABORT: $($sessionRows.Count) external user SQL session(s) are still connected to RMS. Terminate the source client/service cleanly and re-run Stage B."
+}
+Write-Host "Stage B PASS: sqlcmd exited 0 and returned 0 external user SQL sessions on RMS." -ForegroundColor Green
 ```
 
 #### Idle-Session Detection Validation Procedure (Read-Only Probe)
@@ -249,10 +278,10 @@ ORDER BY s.session_id;"
 Before trusting a zero-row result during a live change window, validate that the detector actively catches idle `RMS` sessions:
 
 1. Open an idle read-only SQL connection to `RMS` (with `Pooling=false` so closing immediately ends the session, and execute `SELECT DB_NAME();` so both current database context and shared database locks are established).
-2. Run the Stage B session-detection query from a separate connection to `master`.
+2. Run the Stage B session-detection query from a separate connection to `master` and verify `$LASTEXITCODE -eq 0`.
 3. Confirm the idle `RMS` session is returned (`status = sleeping`, `DetectionSources` containing `CurrentDbContext, HeldLock`).
 4. Close and dispose the idle connection.
-5. Re-run the Stage B session-detection query from `master` and confirm **zero** external `RMS` sessions remain.
+5. Re-run the Stage B session-detection query from `master`, verify `$LASTEXITCODE -eq 0`, and confirm **zero** external `RMS` sessions remain.
 
 ```powershell
 $idleConn = New-Object System.Data.SqlClient.SqlConnection(
@@ -262,27 +291,51 @@ try {
     $cmd = $idleConn.CreateCommand()
     $cmd.CommandText = "SELECT DB_NAME();"
     $null = $cmd.ExecuteScalar()
-    # Run Stage B master query here -> MUST return RMS_IdleProbe_Validation (status = sleeping)
+
+    $probeOpen = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -h -1 -W -Q $sessionQuery 2>&1
+    $probeOpenExit = $LASTEXITCODE
+    if ($probeOpenExit -ne 0) {
+        $probeOpen | ForEach-Object { Write-Host $_ }
+        throw "ABORT: Idle-session validation probe failed (exit code $probeOpenExit)."
+    }
+    $probeOpenRows = @($probeOpen | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+    if (-not ($probeOpenRows -match 'RMS_IdleProbe_Validation')) {
+        throw "ABORT: Session detector failed to detect the open idle RMS_IdleProbe_Validation session."
+    }
+    Write-Host "Validation step 3 PASS: Idle RMS session detected:" -ForegroundColor Green
+    $probeOpenRows | ForEach-Object { Write-Host $_ }
 }
 finally {
     if ($idleConn.State -ne 'Closed') { $idleConn.Close() }
     $idleConn.Dispose()
 }
-# Re-run Stage B master query here -> MUST return 0 rows
+
+$probeClosed = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -h -1 -W -Q $sessionQuery 2>&1
+$probeClosedExit = $LASTEXITCODE
+if ($probeClosedExit -ne 0) {
+    $probeClosed | ForEach-Object { Write-Host $_ }
+    throw "ABORT: Post-close session verification failed (exit code $probeClosedExit)."
+}
+$probeClosedRows = @($probeClosed | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+if ($probeClosedRows.Count -ne 0) {
+    $probeClosedRows | ForEach-Object { Write-Host $_ }
+    throw "ABORT: $($probeClosedRows.Count) external RMS session(s) remain after closing the idle probe."
+}
+Write-Host "Validation step 5 PASS: sqlcmd exited 0 and 0 external RMS sessions remain." -ForegroundColor Green
 ```
 
-- **Expected output:** Zero rows returned after closing the validation probe.
-- **Abort condition:** **Any active or idle external user SQL session** is listed. Identify and terminate the source client/service cleanly and re-run Stage B until zero rows are returned. **Do not proceed to Stage C while any external session exists.**
+- **Expected output:** `sqlcmd` exits `0` and zero rows are returned after closing the validation probe.
+- **Abort condition:** Non-zero `sqlcmd` exit code (e.g., DMV permission denied / `VIEW SERVER STATE` missing) **or** any active or idle external user SQL session is listed. Never interpret empty output from a failed `sqlcmd` call as zero sessions. **Do not proceed to Stage C until `sqlcmd` exits `0` with zero external sessions.**
 
 ### Stage C — Capture Final Pre-Adoption Database Metadata & Data State
 
-With all writes quiesced and zero active sessions confirmed, capture the immutable pre-adoption metadata, schema fingerprint, row counts, checksums, sequences, and identity values, and save the transcript to a timestamped log:
+With all writes quiesced and zero active sessions confirmed, capture the immutable pre-adoption metadata, schema fingerprint, row counts, checksums, sequences, and identity values. Capture the full `sqlcmd` output first, immediately verify `$LASTEXITCODE -eq 0` and presence of every required result set, and **only then** write the accepted baseline log:
 
 ```powershell
 $runTs = Get-Date -Format 'yyyyMMdd_HHmmss'
 $preLog = Join-Path (Get-Location) "outputs\RMS_pre_adoption_state_$runTs.txt"
 
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q "
+$preQuery = @"
 SET NOCOUNT ON;
 SELECT 'CapturedUtc' AS K, CONVERT(nvarchar(30), SYSUTCDATETIME(), 126) AS V
 UNION ALL SELECT 'DatabaseState', state_desc FROM sys.databases WHERE name = N'RMS'
@@ -307,14 +360,41 @@ UNION ALL SELECT 'Transactions', COUNT(*), CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM
 UNION ALL SELECT 'TransactionTypes', COUNT(*), CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM dbo.TransactionTypes;
 
 SELECT name, CAST(current_value AS bigint) AS CurVal FROM sys.sequences WHERE is_ms_shipped = 0 ORDER BY name;
-SELECT IDENT_CURRENT(N'dbo.Statuses') AS StatusesIdent;" | Tee-Object -FilePath $preLog
+SELECT IDENT_CURRENT(N'dbo.Statuses') AS StatusesIdent;
+"@
+
+$preOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q $preQuery 2>&1
+$sqlExit = $LASTEXITCODE
+if ($sqlExit -ne 0) {
+    $preOut | ForEach-Object { Write-Host $_ }
+    throw "ABORT: Stage C pre-adoption snapshot sqlcmd failed (exit code $sqlExit). Baseline log was NOT written."
+}
+
+$preText = ($preOut | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+$requiredPreMarkers = @(
+    'CapturedUtc', 'DatabaseState', 'UserAccess', 'EFHistory',
+    'UserTables', 'DisabledOrUntrustedChecks', 'DisabledTriggers', 'TotalChecks', 'TotalTriggers', 'ConvergedEmpIndexes',
+    'AuthSessions', 'EmployeeLevels', 'Employees', 'LoginAttempts', 'MedicalDocuments',
+    'RequestDecisionAudit', 'Statuses', 'Transactions', 'TransactionTypes',
+    'StatusesIdent'
+)
+$missingPre = @($requiredPreMarkers | Where-Object { $preText -notmatch [regex]::Escape($_) })
+if ($missingPre.Count -gt 0) {
+    Write-Host $preText
+    throw "ABORT: Stage C pre-adoption snapshot is incomplete; missing required result-set marker(s): $($missingPre -join ', '). Baseline log was NOT written."
+}
+
+Set-Content -LiteralPath $preLog -Value $preText -Encoding UTF8
+Write-Host $preText
+Write-Host "Stage C PASS: Accepted pre-adoption snapshot written to $preLog" -ForegroundColor Green
 ```
 
 - **Expected output:**
+  - `sqlcmd` exits `0` and all required result-set markers are present before `$preLog` is written.
   - `DatabaseState = ONLINE`, `UserAccess = MULTI_USER`, `EFHistory = NULL`.
   - `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 0`.
   - Complete row counts, table checksums, sequence `current_value`, and `StatusesIdent` saved to `$preLog`.
-- **Abort condition:** `EFHistory` is not `NULL`, `DatabaseState <> ONLINE`, any disabled/untrusted check constraint or disabled trigger exists, or unexpected schema counts/objects appear. **Abort and investigate before taking the backup or running adoption.**
+- **Abort condition:** Non-zero `sqlcmd` exit code, missing result set, `EFHistory` is not `NULL`, `DatabaseState <> ONLINE`, any disabled/untrusted check constraint or disabled trigger exists, or unexpected schema counts/objects appear. **Abort and investigate before taking the backup or running adoption.**
 
 ### Stage D — Create a Fresh `COPY_ONLY, CHECKSUM` Backup & Independent Off-Project Copy
 
@@ -322,8 +402,11 @@ Take a **brand-new** backup of the quiesced `RMS` database immediately prior to 
 
 - **Preferred independent storage targets:**
   1. An **external physical drive** (e.g., mounted USB/external SSD such as `E:\RMS_Backups`), or
-  2. **Network backup storage** (e.g., a dedicated UNC share such as `\\backup-host\RMS_Backups`).
-- **Important storage-independence rule:** A separate folder—or even a separate drive letter/partition—on the **same physical disk** as the repository and LocalDB data files is **not** equivalent to independent physical storage (a single physical disk failure, controller fault, or local volume corruption destroys both copies together). The script below verifies that the configured path is not a placeholder, resides outside the project directory, and checks physical disk independence (`DiskNumber`) for local drive letters (failing closed unless an operator explicitly approves a documented override).
+  2. **Network backup storage** (e.g., a dedicated UNC share on a separate host such as `\\backup-host\RMS_Backups`).
+- **Fail-closed physical storage independence rules:**
+  - A separate folder—or even a separate drive letter/partition—on the **same physical disk** as the repository and LocalDB data files is **not** equivalent to independent physical storage (a single physical disk failure, controller fault, or local volume corruption destroys both copies together).
+  - For **local drive destinations**, the script queries `Get-Partition` for **both** the repository drive and the backup drive. If **either** query fails, or if **either** drive cannot be mapped to a physical `DiskNumber`, the script **aborts immediately (fail closed)**—never warning and continuing. If both map to the same physical disk, the script aborts unless `$AllowSamePhysicalDiskOverride = $true` is explicitly set with documented risk acceptance.
+  - For **UNC network destinations**, a UNC path alone does **not** prove physical independence (for example, a loopback share such as `\\localhost\...` or `\\<this-host>\...` can point to the same local disk). The script rejects local-host UNC paths and requires explicit operator confirmation (`$ConfirmUncIsIndependentStorage = $true`) that the UNC share is hosted on physically separate network backup storage.
 
 ```powershell
 $bakTs = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -332,6 +415,10 @@ $primaryBak = Join-Path (Get-Location) "outputs\RMS_live_adoption_$bakTs.bak"
 # REQUIRED: Replace the placeholder below with a REAL backup destination OUTSIDE the project directory.
 # Prefer an external physical drive (e.g. "E:\RMS_Backups") or network backup storage (e.g. "\\backup-host\RMS_Backups").
 $externalDir = "<REQUIRED_EXTERNAL_OR_NETWORK_BACKUP_DIR>"
+
+# For UNC destinations ONLY: set to $true ONLY after verifying the remote share resides on independent physical backup storage.
+$ConfirmUncIsIndependentStorage = $false
+
 # Keep $false so a folder or partition on the same physical disk is rejected automatically.
 # Only set $true with explicit documented risk acceptance if no external drive or network share is available.
 $AllowSamePhysicalDiskOverride = $false
@@ -349,30 +436,62 @@ if ($resolvedExternal.StartsWith($repoRoot, [System.StringComparison]::OrdinalIg
     throw "ABORT: External backup path ($resolvedExternal) must be OUTSIDE the project directory ($repoRoot)."
 }
 
-# Verify physical storage independence (UNC network storage vs. local drive DiskNumber check)
+# Fail-closed physical storage independence check
 if ($resolvedExternal.StartsWith('\\')) {
-    Write-Host "Storage check: Network backup destination detected ($resolvedExternal)." -ForegroundColor Green
+    $uncHost = ($resolvedExternal.TrimStart('\') -split '\\')[0]
+    if ([string]::IsNullOrWhiteSpace($uncHost) -or
+        $uncHost -ieq 'localhost' -or
+        $uncHost -eq '127.0.0.1' -or
+        $uncHost -ieq $env:COMPUTERNAME) {
+        throw "ABORT (FAIL CLOSED): UNC path '$resolvedExternal' points to local host '$uncHost' and does not provide independent backup storage."
+    }
+    if (-not $ConfirmUncIsIndependentStorage) {
+        throw "ABORT (FAIL CLOSED): UNC path '$resolvedExternal' is NOT automatic proof of physical independence. Verify that share host '$uncHost' resides on independent backup storage, then set `$ConfirmUncIsIndependentStorage = `$true and re-run Stage D."
+    }
+    Write-Host "Storage check PASS: Operator confirmed UNC share '$resolvedExternal' (host '$uncHost') is hosted on independent backup storage." -ForegroundColor Green
 }
 else {
-    $repoDriveLetter = ([System.IO.Path]::GetPathRoot($repoRoot)).TrimEnd(':\')
-    $extDriveLetter  = ([System.IO.Path]::GetPathRoot($resolvedExternal)).TrimEnd(':\')
+    $repoRootPath = [System.IO.Path]::GetPathRoot($repoRoot)
+    $extRootPath  = [System.IO.Path]::GetPathRoot($resolvedExternal)
+    if ($repoRootPath -notmatch '^[A-Za-z]:\\?$' -or $extRootPath -notmatch '^[A-Za-z]:\\?$') {
+        throw "ABORT (FAIL CLOSED): Could not resolve standard drive letters for repository ('$repoRootPath') or backup destination ('$extRootPath'). Cannot verify physical disk independence."
+    }
+    $repoDriveLetter = $repoRootPath.Substring(0, 1)
+    $extDriveLetter  = $extRootPath.Substring(0, 1)
+
     try {
-        $repoDisk = (Get-Partition -DriveLetter $repoDriveLetter -ErrorAction Stop).DiskNumber
-        $extDisk  = (Get-Partition -DriveLetter $extDriveLetter -ErrorAction Stop).DiskNumber
-        if ($repoDisk -eq $extDisk) {
-            $msg = "Destination '$resolvedExternal' (Drive ${extDriveLetter}:) is on the SAME physical disk (Disk $extDisk) as the project/database volume (Drive ${repoDriveLetter}:). A separate folder or partition on the same physical disk is NOT equivalent to independent physical storage."
-            if (-not $AllowSamePhysicalDiskOverride) {
-                throw "ABORT: $msg Configure an external physical drive or network backup share, or document explicit risk acceptance before overriding."
-            }
-            Write-Warning "OVERRIDE ENABLED: $msg"
-        }
-        else {
-            Write-Host "Storage check: Separate physical disk confirmed (Repo Disk=$repoDisk, Backup Disk=$extDisk)." -ForegroundColor Green
-        }
+        $repoPartitions = @(Get-Partition -DriveLetter $repoDriveLetter -ErrorAction Stop)
     }
     catch {
-        if ($_.Exception.Message -like 'ABORT:*') { throw }
-        Write-Warning "Could not query physical DiskNumber via Get-Partition ($($_.Exception.Message)). Confirm manually that '$resolvedExternal' resides on an external physical drive or independent storage."
+        throw "ABORT (FAIL CLOSED): Failed to query physical disk for repository drive ${repoDriveLetter}: via Get-Partition ($($_.Exception.Message)). Do NOT proceed without verified physical storage independence."
+    }
+    try {
+        $extPartitions = @(Get-Partition -DriveLetter $extDriveLetter -ErrorAction Stop)
+    }
+    catch {
+        throw "ABORT (FAIL CLOSED): Failed to query physical disk for backup drive ${extDriveLetter}: via Get-Partition ($($_.Exception.Message)). Do NOT proceed without verified physical storage independence."
+    }
+
+    $repoDiskNums = @($repoPartitions | Where-Object { $null -ne $_.DiskNumber } | Select-Object -ExpandProperty DiskNumber -Unique)
+    $extDiskNums  = @($extPartitions  | Where-Object { $null -ne $_.DiskNumber } | Select-Object -ExpandProperty DiskNumber -Unique)
+
+    if ($repoDiskNums.Count -eq 0) {
+        throw "ABORT (FAIL CLOSED): Repository drive ${repoDriveLetter}: could not be mapped to a physical DiskNumber."
+    }
+    if ($extDiskNums.Count -eq 0) {
+        throw "ABORT (FAIL CLOSED): Backup drive ${extDriveLetter}: could not be mapped to a physical DiskNumber."
+    }
+
+    $sharedDisks = @($repoDiskNums | Where-Object { $_ -in $extDiskNums })
+    if ($sharedDisks.Count -gt 0) {
+        $msg = "Destination '$resolvedExternal' (Drive ${extDriveLetter}:, Disk(s): $($extDiskNums -join ',')) shares physical disk(s) ($($sharedDisks -join ',')) with the repository/database volume (Drive ${repoDriveLetter}:). A separate folder or partition on the same physical disk is NOT equivalent to independent physical storage."
+        if (-not $AllowSamePhysicalDiskOverride) {
+            throw "ABORT (FAIL CLOSED): $msg Mount an external physical drive or configure independent network backup storage, or document explicit risk acceptance before overriding."
+        }
+        Write-Warning "EXPLICIT RISK-ACCEPTANCE OVERRIDE ENABLED: $msg"
+    }
+    else {
+        Write-Host "Storage check PASS: Separate physical disk verified (Repo Drive ${repoDriveLetter}: Disk=$($repoDiskNums -join ','), Backup Drive ${extDriveLetter}: Disk=$($extDiskNums -join ','))." -ForegroundColor Green
     }
 }
 
@@ -382,8 +501,12 @@ if ((Test-Path -LiteralPath $primaryBak) -or (Test-Path -LiteralPath $secondaryB
 }
 
 $sqlPrimaryBak = $primaryBak.Replace("'", "''")
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "BACKUP DATABASE [RMS] TO DISK = N'$sqlPrimaryBak' WITH COPY_ONLY, CHECKSUM, STATS = 10, DESCRIPTION = N'RMS fresh post-quiesce pre-live adoption backup ($bakTs)';"
-if ($LASTEXITCODE -ne 0) { throw "BACKUP DATABASE failed with exit code $LASTEXITCODE." }
+$bakOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "BACKUP DATABASE [RMS] TO DISK = N'$sqlPrimaryBak' WITH COPY_ONLY, CHECKSUM, STATS = 10, DESCRIPTION = N'RMS fresh post-quiesce pre-live adoption backup ($bakTs)';" 2>&1
+$sqlExit = $LASTEXITCODE
+$bakOut | ForEach-Object { Write-Host $_ }
+if ($sqlExit -ne 0) {
+    throw "ABORT: BACKUP DATABASE failed with exit code $sqlExit."
+}
 
 Copy-Item -LiteralPath $primaryBak -Destination $secondaryBak -ErrorAction Stop
 
@@ -398,11 +521,11 @@ if ($hPrimary -ne $hSecondary) {
 ```
 
 - **Expected output:**
-  - Storage independence check passes (`Separate physical disk confirmed` or `Network backup destination detected`).
-  - `BACKUP DATABASE successfully processed ...` with exit code `0`.
+  - Storage independence check passes (`Separate physical disk verified` or operator-confirmed independent UNC storage).
+  - `BACKUP DATABASE successfully processed ...` with `sqlcmd` exit code `0`.
   - Both `$primaryBak` and `$secondaryBak` exist with identical non-zero `Length` and identical `SHA256` hashes.
   - `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS` on independent external or network storage.
-- **Abort condition:** Unconfigured placeholder path, unreachable external directory, `$secondaryBak` inside the project directory, destination on the same physical disk (without explicit documented override), non-zero `sqlcmd` exit code, missing or zero-byte file, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
+- **Abort condition:** Unconfigured placeholder path, unreachable external directory, `$secondaryBak` inside the project directory, `Get-Partition` failure or unmappable physical disk, local-host or unconfirmed UNC share, destination on the same physical disk (without explicit documented override), non-zero `sqlcmd` exit code, missing or zero-byte file, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
 
 ### Stage E — Verify Both Fresh Backups with `RESTORE VERIFYONLY WITH CHECKSUM`
 
@@ -410,18 +533,26 @@ Verify the integrity of **both** the primary fresh backup and the independent of
 
 ```powershell
 foreach ($candidate in @($primaryBak, $secondaryBak)) {
-    Write-Output "Verifying backup: $candidate"
-    sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$candidate' WITH CHECKSUM;"
-    if ($LASTEXITCODE -ne 0) {
-        throw "ABORT: RESTORE VERIFYONLY WITH CHECKSUM failed for $candidate (exit code $LASTEXITCODE)."
+    Write-Host "Verifying backup: $candidate"
+    $sqlCandidate = $candidate.Replace("'", "''")
+    $verOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$sqlCandidate' WITH CHECKSUM;" 2>&1
+    $sqlExit = $LASTEXITCODE
+    $verOut | ForEach-Object { Write-Host $_ }
+    if ($sqlExit -ne 0) {
+        throw "ABORT: RESTORE VERIFYONLY WITH CHECKSUM failed for '$candidate' (exit code $sqlExit)."
+    }
+    $verText = ($verOut | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+    if ($verText -notmatch '(?i)is valid') {
+        throw "ABORT: RESTORE VERIFYONLY output for '$candidate' did not confirm a valid backup set."
     }
 }
+Write-Host "Stage E PASS: Both fresh backup copies passed RESTORE VERIFYONLY WITH CHECKSUM." -ForegroundColor Green
 ```
 
-Re-confirm zero active SQL sessions on `RMS` (Stage B query) if any delay occurred during backup transfer.
+Re-confirm zero active SQL sessions on `RMS` (Stage B query with `$LASTEXITCODE` check) if any delay occurred during backup transfer.
 
 - **Expected output:** `The backup set on file 1 is valid.` for **both** `$primaryBak` and `$secondaryBak`, exit code `0`.
-- **Abort condition:** Any verification error, checksum error, or missing verification on either copy. **Abort immediately; do not proceed to Stage F.**
+- **Abort condition:** Any non-zero `sqlcmd` exit code, verification error, checksum error, or missing verification on either copy. **Abort immediately; do not proceed to Stage F.**
 
 ### Stage F — Run Hardened Baseline Adoption
 
@@ -430,6 +561,11 @@ Re-confirm zero active SQL sessions on `RMS` (Stage B query) if any delay occurr
 ```powershell
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
 dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
+$adoptExit = $LASTEXITCODE
+if ($adoptExit -ne 0) {
+    throw "ABORT: Stage F baseline adoption failed (exit code $adoptExit). Inspect diagnostics above; do not force-apply migrations."
+}
+Write-Host "Stage F PASS: Baseline adoption exited 0." -ForegroundColor Green
 ```
 
 - **Expected output:** Exit code `0`. SQL log shows `CREATE TABLE [__EFMigrationsHistory] ...` and one `INSERT INTO [__EFMigrationsHistory]` for `20261125205907_InitialRmsSchema` (`ProductVersion = 10.0.15`), with **no** `CREATE TABLE` DDL for application tables (`InitialRmsSchema.Up()` is not executed).
@@ -438,18 +574,33 @@ dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
 ### Stage G — Verify Initial Baseline History Row
 
 ```powershell
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q "SET NOCOUNT ON; SELECT MigrationId, ProductVersion FROM dbo.__EFMigrationsHistory ORDER BY MigrationId;"
+$histOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT MigrationId + '|' + ProductVersion FROM dbo.__EFMigrationsHistory ORDER BY MigrationId;" 2>&1
+$sqlExit = $LASTEXITCODE
+$histOut | ForEach-Object { Write-Host $_ }
+if ($sqlExit -ne 0) {
+    throw "ABORT: Stage G migration-history verification sqlcmd failed (exit code $sqlExit)."
+}
+$histRows = @($histOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+if ($histRows.Count -ne 1 -or $histRows[0] -ne '20261125205907_InitialRmsSchema|10.0.15') {
+    throw "ABORT: Stage G expected exactly '20261125205907_InitialRmsSchema|10.0.15', got $($histRows.Count) row(s): $($histRows -join ', ')."
+}
+Write-Host "Stage G PASS: Initial baseline history row verified." -ForegroundColor Green
 ```
 
-- **Expected output:** Exactly one row:
-  - `20261125205907_InitialRmsSchema` | `10.0.15`
-- **Abort condition:** Missing row, unexpected migration ID, or more than one row. **Stop and execute Section 2 Recovery Plan if history is inconsistent.**
+- **Expected output:** `sqlcmd` exits `0` and returns exactly one row:
+  - `20261125205907_InitialRmsSchema|10.0.15`
+- **Abort condition:** Non-zero `sqlcmd` exit code, missing row, unexpected migration ID, or more than one row. **Stop and execute Section 2 Recovery Plan if history is inconsistent.**
 
 ### Stage H — Apply Phase 2 Convergence Migration
 
 ```powershell
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
 dotnet run --project RMS-BACKEND -- --apply-migrations
+$convExit = $LASTEXITCODE
+if ($convExit -ne 0) {
+    throw "ABORT: Stage H convergence migration failed (exit code $convExit). Keep maintenance mode enabled and follow Section 2 Recovery Plan."
+}
+Write-Host "Stage H PASS: Convergence migration exited 0." -ForegroundColor Green
 ```
 
 - **Expected output:** Exit code `0`. EF Core logs `Applying migration '20261126160943_ConvergeRmsSchema'.`, creates `IX_Employees_DepartmentID` and `IX_Employees_ManagerId`, no-ops safely on pre-existing `LoginAttempts` and `CK_RMS_Employees_EmploymentDate`, and records `20261126160943_ConvergeRmsSchema` (`10.0.15`).
@@ -458,23 +609,44 @@ dotnet run --project RMS-BACKEND -- --apply-migrations
 ### Stage I — Verify Both Migration History Entries & No-Op Re-Run
 
 ```powershell
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q "SET NOCOUNT ON; SELECT MigrationId, ProductVersion FROM dbo.__EFMigrationsHistory ORDER BY MigrationId;"
+$histOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT MigrationId + '|' + ProductVersion FROM dbo.__EFMigrationsHistory ORDER BY MigrationId;" 2>&1
+$sqlExit = $LASTEXITCODE
+$histOut | ForEach-Object { Write-Host $_ }
+if ($sqlExit -ne 0) {
+    throw "ABORT: Stage I migration-history verification sqlcmd failed (exit code $sqlExit)."
+}
+$histRows = @($histOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+$expectedHist = @(
+    '20261125205907_InitialRmsSchema|10.0.15',
+    '20261126160943_ConvergeRmsSchema|10.0.15'
+)
+if ($histRows.Count -ne 2 -or $histRows[0] -ne $expectedHist[0] -or $histRows[1] -ne $expectedHist[1]) {
+    throw "ABORT: Stage I unexpected __EFMigrationsHistory rows: $($histRows -join ', ')."
+}
+
 dotnet run --project RMS-BACKEND -- --apply-migrations
+$noopExit = $LASTEXITCODE
+if ($noopExit -ne 0) {
+    throw "ABORT: Stage I no-op --apply-migrations re-run failed (exit code $noopExit)."
+}
+Write-Host "Stage I PASS: Both migration rows and no-op re-run verified." -ForegroundColor Green
 ```
 
 - **Expected output:**
-  - Exactly two rows in `dbo.__EFMigrationsHistory`:
-    1. `20261125205907_InitialRmsSchema` | `10.0.15`
-    2. `20261126160943_ConvergeRmsSchema` | `10.0.15`
+  - `sqlcmd` exits `0` and returns exactly two rows in `dbo.__EFMigrationsHistory`:
+    1. `20261125205907_InitialRmsSchema|10.0.15`
+    2. `20261126160943_ConvergeRmsSchema|10.0.15`
   - Second `--apply-migrations` logs `No migrations were applied. The database is already up to date.` and exits `0`.
-- **Abort condition:** Missing/extra migration rows or pending migrations still reported. **Do not reopen writes; investigate or execute Section 2 Recovery Plan.**
+- **Abort condition:** Non-zero exit code, missing/extra migration rows, or pending migrations still reported. **Do not reopen writes; investigate or execute Section 2 Recovery Plan.**
 
 ### Stage J — Verify Converged Schema, Data Preservation, Constraints & Triggers
+
+Capture the full `sqlcmd` output first, immediately verify `$LASTEXITCODE -eq 0` and presence of all required result sets, and **only then** write `$postLog`:
 
 ```powershell
 $postLog = Join-Path (Get-Location) "outputs\RMS_post_adoption_state_$runTs.txt"
 
-sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q "
+$postQuery = @"
 SET NOCOUNT ON;
 SELECT 'UserTables' AS Metric, COUNT(*) AS Cnt FROM sys.tables WHERE is_ms_shipped = 0
 UNION ALL SELECT 'DisabledOrUntrustedChecks', COUNT(*) FROM sys.check_constraints WHERE is_disabled = 1 OR is_not_trusted = 1
@@ -494,7 +666,32 @@ UNION ALL SELECT 'Transactions', COUNT(*), CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM
 UNION ALL SELECT 'TransactionTypes', COUNT(*), CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM dbo.TransactionTypes;
 
 SELECT name, CAST(current_value AS bigint) AS CurVal FROM sys.sequences WHERE is_ms_shipped = 0 ORDER BY name;
-SELECT IDENT_CURRENT(N'dbo.Statuses') AS StatusesIdent;" | Tee-Object -FilePath $postLog
+SELECT IDENT_CURRENT(N'dbo.Statuses') AS StatusesIdent;
+"@
+
+$postOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -W -Q $postQuery 2>&1
+$sqlExit = $LASTEXITCODE
+if ($sqlExit -ne 0) {
+    $postOut | ForEach-Object { Write-Host $_ }
+    throw "ABORT: Stage J post-adoption verification sqlcmd failed (exit code $sqlExit). Post-adoption log was NOT written."
+}
+
+$postText = ($postOut | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+$requiredPostMarkers = @(
+    'UserTables', 'DisabledOrUntrustedChecks', 'DisabledTriggers', 'TotalChecks', 'TotalTriggers', 'ConvergedEmpIndexes',
+    'AuthSessions', 'EmployeeLevels', 'Employees', 'LoginAttempts', 'MedicalDocuments',
+    'RequestDecisionAudit', 'Statuses', 'Transactions', 'TransactionTypes',
+    'StatusesIdent'
+)
+$missingPost = @($requiredPostMarkers | Where-Object { $postText -notmatch [regex]::Escape($_) })
+if ($missingPost.Count -gt 0) {
+    Write-Host $postText
+    throw "ABORT: Stage J post-adoption snapshot is incomplete; missing required result-set marker(s): $($missingPost -join ', '). Post-adoption log was NOT written."
+}
+
+Set-Content -LiteralPath $postLog -Value $postText -Encoding UTF8
+Write-Host $postText
+Write-Host "Stage J PASS: Accepted post-adoption snapshot written to $postLog" -ForegroundColor Green
 ```
 
 - **Expected output:**
@@ -557,29 +754,31 @@ $sqlBackupPath = $BackupPath.Replace("'", "''")
 
 Write-Host "[1/4] Verifying backup integrity with CHECKSUM before touching [$DatabaseName]..."
 $verifyOut = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$sqlBackupPath' WITH CHECKSUM;" 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "RECOVERY ABORTED: RESTORE VERIFYONLY WITH CHECKSUM failed (exit code $LASTEXITCODE). [$DatabaseName] was NOT altered."
-    $verifyOut | ForEach-Object { Write-Host $_ }
+$verifyExit = $LASTEXITCODE
+$verifyOut | ForEach-Object { Write-Host $_ }
+if ($verifyExit -ne 0) {
+    Write-Error "RECOVERY ABORTED: RESTORE VERIFYONLY WITH CHECKSUM failed (exit code $verifyExit). [$DatabaseName] was NOT altered."
     throw "Backup verification failed. Retry using the second independent off-project backup copy."
 }
-$verifyOut | ForEach-Object { Write-Host $_ }
 
 $restoreSucceeded = $false
 try {
     # 2. Enter SINGLE_USER mode (connection stays on master)
     Write-Host "[2/4] Switching [$DatabaseName] to SINGLE_USER WITH ROLLBACK IMMEDIATE..."
     $suOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;" 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $suExit = $LASTEXITCODE
+    if ($suExit -ne 0) {
         $suOut | ForEach-Object { Write-Host $_ }
-        throw "Failed to set [$DatabaseName] to SINGLE_USER (exit code $LASTEXITCODE)."
+        throw "Failed to set [$DatabaseName] to SINGLE_USER (exit code $suExit)."
     }
 
     # 3. Restore database with CHECKSUM and full RECOVERY (connection stays on master)
     Write-Host "[3/4] Restoring [$DatabaseName] from '$BackupPath'..."
     $restoreOut = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE DATABASE [$DatabaseName] FROM DISK = N'$sqlBackupPath' WITH REPLACE, RECOVERY, CHECKSUM, STATS = 10;" 2>&1
+    $restoreExit = $LASTEXITCODE
     $restoreOut | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -ne 0) {
-        throw "RESTORE DATABASE failed with exit code $LASTEXITCODE."
+    if ($restoreExit -ne 0) {
+        throw "RESTORE DATABASE failed with exit code $restoreExit."
     }
 
     $restoreSucceeded = $true
@@ -593,10 +792,13 @@ catch {
     Write-Host "RestoreSucceeded: $restoreSucceeded"
 
     Write-Host "--- Current sys.databases state (queried from master) ---"
-    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';"
+    $diagStateOut = sqlcmd -S $ServerInstance -d master -E -b -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $diagStateExit = $LASTEXITCODE
+    $diagStateOut | ForEach-Object { Write-Host $_ }
+    if ($diagStateExit -ne 0) { Write-Warning "Diagnostic sys.databases query failed (exit code $diagStateExit)." }
 
     Write-Host "--- External user sessions referencing [$DatabaseName] ---"
-    sqlcmd -S $ServerInstance -d master -E -W -Q "
+    $diagSessOut = sqlcmd -S $ServerInstance -d master -E -b -W -Q "
 SET NOCOUNT ON;
 DECLARE @TargetDbId int = DB_ID(N'$DatabaseName');
 ;WITH TargetSessions AS (
@@ -612,10 +814,16 @@ FROM TargetSessions AS ts
 INNER JOIN sys.dm_exec_sessions AS s ON s.session_id = ts.session_id
 WHERE s.is_user_process = 1 AND s.session_id <> @@SPID
 GROUP BY s.session_id, s.login_name, s.host_name, s.program_name, s.status
-ORDER BY s.session_id;"
+ORDER BY s.session_id;" 2>&1
+    $diagSessExit = $LASTEXITCODE
+    $diagSessOut | ForEach-Object { Write-Host $_ }
+    if ($diagSessExit -ne 0) { Write-Warning "Diagnostic session query failed (exit code $diagSessExit); do NOT assume zero external sessions." }
 
     Write-Host "--- Recent restore history (msdb) ---"
-    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT TOP 5 restore_date, destination_database_name, restore_type, replace, recovery FROM msdb.dbo.restorehistory WHERE destination_database_name = N'$DatabaseName' ORDER BY restore_date DESC;"
+    $diagHistOut = sqlcmd -S $ServerInstance -d master -E -b -W -Q "SET NOCOUNT ON; SELECT TOP 5 restore_date, destination_database_name, restore_type, replace, recovery FROM msdb.dbo.restorehistory WHERE destination_database_name = N'$DatabaseName' ORDER BY restore_date DESC;" 2>&1
+    $diagHistExit = $LASTEXITCODE
+    $diagHistOut | ForEach-Object { Write-Host $_ }
+    if ($diagHistExit -ne 0) { Write-Warning "Diagnostic msdb.dbo.restorehistory query failed (exit code $diagHistExit)." }
 
     Write-Host "==============================================================" -ForegroundColor Red
     throw
@@ -623,42 +831,55 @@ ORDER BY s.session_id;"
 finally {
     # ALWAYS inspect [$DatabaseName] state from master once recovery has begun (no flag gating).
     Write-Host "[finally] Inspecting [$DatabaseName] state from master..."
-    $stateLines = sqlcmd -S $ServerInstance -d master -E -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
-    $dbState = ($stateLines | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
-    Write-Host "[finally] Observed database state: $dbState"
-
-    if ($dbState -like "ONLINE|*") {
-        if ($dbState -in @("ONLINE|SINGLE_USER", "ONLINE|RESTRICTED_USER")) {
-            Write-Host "[finally] [$DatabaseName] is $dbState; attempting ALTER DATABASE [$DatabaseName] SET MULTI_USER from master..."
-            $muOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET MULTI_USER;" 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "[finally] CRITICAL: Failed to return [$DatabaseName] from $dbState to MULTI_USER (exit code $LASTEXITCODE). Keep maintenance mode ENABLED, do NOT start RMS-BACKEND, and escalate to DBA."
-                $muOut | ForEach-Object { Write-Host $_ }
-            } else {
-                Write-Host "[finally] [$DatabaseName] access mode restored to ONLINE | MULTI_USER." -ForegroundColor Green
-            }
-        } else {
-            Write-Host "[finally] [$DatabaseName] is ONLINE | MULTI_USER." -ForegroundColor Green
-        }
-    }
-    elseif ($dbState -match '^(RESTORING|RECOVERY_PENDING|SUSPECT)\|') {
-        Write-Host ""
-        Write-Host "================ CRITICAL: RECOVERY NOT COMPLETE ================" -ForegroundColor Red
-        Write-Host "[$DatabaseName] is currently in state '$dbState' - recovery did NOT succeed." -ForegroundColor Red
-        Write-Host "Required operator actions:" -ForegroundColor Yellow
-        Write-Host "  1. Keep maintenance mode ENABLED. Do NOT start RMS-BACKEND."
-        Write-Host "  2. Do NOT run 'dotnet ef database update 0' or 'ALTER DATABASE SET MULTI_USER' while non-ONLINE."
-        Write-Host "  3. Inspect the SQL Server error log and verify disk space / file permissions on LocalDB data files."
-        Write-Host "  4. Re-run this recovery procedure from master using the verified second independent off-project backup copy (`$secondaryBak)."
-        Write-Host "  5. If state_desc is RECOVERY_PENDING or SUSPECT after retrying with `$secondaryBak, escalate to a DBA before taking any further action."
-        Write-Host "=================================================================" -ForegroundColor Red
+    $stateLines = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $stateExit = $LASTEXITCODE
+    if ($stateExit -ne 0) {
+        $stateLines | ForEach-Object { Write-Host $_ }
+        Write-Error "[finally] CRITICAL: Failed to query [$DatabaseName] state from master (exit code $stateExit). Keep maintenance mode ENABLED, do NOT start RMS-BACKEND, and escalate to DBA."
     }
     else {
-        Write-Error "[finally] CRITICAL: Unexpected or unavailable database state '$dbState' for [$DatabaseName]. Recovery did NOT succeed. Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+        $dbState = ($stateLines | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+        Write-Host "[finally] Observed database state: $dbState"
+
+        if ($dbState -like "ONLINE|*") {
+            if ($dbState -in @("ONLINE|SINGLE_USER", "ONLINE|RESTRICTED_USER")) {
+                Write-Host "[finally] [$DatabaseName] is $dbState; attempting ALTER DATABASE [$DatabaseName] SET MULTI_USER from master..."
+                $muOut = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET MULTI_USER;" 2>&1
+                $muExit = $LASTEXITCODE
+                if ($muExit -ne 0) {
+                    Write-Error "[finally] CRITICAL: Failed to return [$DatabaseName] from $dbState to MULTI_USER (exit code $muExit). Keep maintenance mode ENABLED, do NOT start RMS-BACKEND, and escalate to DBA."
+                    $muOut | ForEach-Object { Write-Host $_ }
+                } else {
+                    Write-Host "[finally] [$DatabaseName] access mode restored to ONLINE | MULTI_USER." -ForegroundColor Green
+                }
+            } else {
+                Write-Host "[finally] [$DatabaseName] is ONLINE | MULTI_USER." -ForegroundColor Green
+            }
+        }
+        elseif ($dbState -match '^(RESTORING|RECOVERY_PENDING|SUSPECT)\|') {
+            Write-Host ""
+            Write-Host "================ CRITICAL: RECOVERY NOT COMPLETE ================" -ForegroundColor Red
+            Write-Host "[$DatabaseName] is currently in state '$dbState' - recovery did NOT succeed." -ForegroundColor Red
+            Write-Host "Required operator actions:" -ForegroundColor Yellow
+            Write-Host "  1. Keep maintenance mode ENABLED. Do NOT start RMS-BACKEND."
+            Write-Host "  2. Do NOT run 'dotnet ef database update 0' or 'ALTER DATABASE SET MULTI_USER' while non-ONLINE."
+            Write-Host "  3. Inspect the SQL Server error log and verify disk space / file permissions on LocalDB data files."
+            Write-Host "  4. Re-run this recovery procedure from master using the verified second independent off-project backup copy (`$secondaryBak)."
+            Write-Host "  5. If state_desc is RECOVERY_PENDING or SUSPECT after retrying with `$secondaryBak, escalate to a DBA before taking any further action."
+            Write-Host "=================================================================" -ForegroundColor Red
+        }
+        else {
+            Write-Error "[finally] CRITICAL: Unexpected or unavailable database state '$dbState' for [$DatabaseName]. Recovery did NOT succeed. Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+        }
     }
 
     Write-Host "[finally] Final database status (queried from master):"
-    sqlcmd -S $ServerInstance -d master -E -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';"
+    $finalOut = sqlcmd -S $ServerInstance -d master -E -b -W -Q "SET NOCOUNT ON; SELECT name, state_desc, user_access_desc, is_read_only FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $finalExit = $LASTEXITCODE
+    $finalOut | ForEach-Object { Write-Host $_ }
+    if ($finalExit -ne 0) {
+        Write-Warning "[finally] Final sys.databases status query failed (exit code $finalExit)."
+    }
 }
 ```
 
