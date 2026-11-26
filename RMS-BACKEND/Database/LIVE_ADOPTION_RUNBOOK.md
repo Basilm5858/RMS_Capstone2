@@ -584,11 +584,11 @@ function Write-RmsFpBinaryStream {
         $offset += $bytesRead
     }
 
-    # Verify no undeclared trailing bytes remain beyond DeclaredLength
+    # Verify clean zero-byte EOF beyond DeclaredLength (reject both undeclared trailing bytes and negative sentinel values)
     $probeBuf = New-Object byte[] 1
     $extraRead = [int](& $ReadChunk $offset $probeBuf 1)
-    if ($extraRead -gt 0) {
-        throw "ABORT (FAIL CLOSED): Stream reader returned undeclared trailing bytes past $DeclaredLength for $Context."
+    if ($extraRead -ne 0) {
+        throw "ABORT (FAIL CLOSED): Stream reader EOF probe returned unexpected non-zero count ($extraRead) past $DeclaredLength for $Context."
     }
 }
 
@@ -2327,7 +2327,427 @@ finally {
 }
 ```
 
-3. **Verify the restored `RMS` database:**
-   - Confirm final output reported `ONLINE|MULTI_USER|0`.
-   - Re-run the Stage C pre-adoption assertion script and confirm `EFHistory = NULL`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, and exact match across all 9 table row counts, versioned lossless SHA-256 table fingerprints (`RMS-FP-v2`), schema fingerprints, sequences, and `Statuses` identity against the original Stage C baseline (`$preLog` / `$preStatePath`).
-4. **Reopen the application:** Start `RMS-BACKEND`, confirm clean startup and run Stage K smoke checks (Phase K.1 strictly read-only, plus optional Phase K.2 if authorized), exit maintenance mode, and log the rollback outcome and root cause before scheduling any retry.
+3. **Verify the restored `RMS` database against the ORIGINAL Stage C baseline (Dedicated Recovery Parity Verification):**
+   - Confirm Step 2's final output reported `ONLINE|MULTI_USER|0`.
+   - **PROHIBITED:** Do **not** re-run the full Stage C baseline-creation script—re-running Stage C would create a new baseline and overwrite `$preState`, `$preLog`, and `$preStatePath`.
+   - Execute the dedicated recovery parity verification block below. It loads the **original** Stage C JSON baseline into an immutable `$originalPreState` variable (never modifying `$preState`, `$preLog`, or `$preStatePath`), reloads only the Stage C `RMS-FP-v2` helper definitions if the PowerShell session restarted (without running Stage C's snapshot or evidence writes), captures the restored state into a separate `$restoredState` variable, verifies every SQL metric, all 9 tables / 57 columns (`RowCount`, `FormatVersion`, `ColumnCount`, `Sha256`, `SchemaSha256`), both sequences, and `Statuses` identity against `$originalPreState`, and persists a separate readback-verified recovery evidence pair (`RMS_recovery_verification_<timestamp>.json` and `.txt`):
+
+```powershell
+# Dedicated Recovery Parity Verification (NEVER re-runs Stage C and NEVER overwrites $preState, $preLog, or $preStatePath)
+$expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
+$currentDir       = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+if (-not $currentDir.Equals($expectedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+    -not (Test-Path -LiteralPath (Join-Path $currentDir '.git'))) {
+    throw "ABORT (FAIL CLOSED): Recovery verification must run from the RMS Git repository root '$expectedRepoRoot' (current directory: '$currentDir')."
+}
+$outputsDir = Join-Path $expectedRepoRoot 'outputs'
+if (-not (Test-Path -LiteralPath $outputsDir -PathType Container)) {
+    throw "ABORT (FAIL CLOSED): Expected outputs directory '$outputsDir' does not exist."
+}
+
+# 1. Identify ORIGINAL Stage C baseline paths (if the shell restarted, set $originalPreStatePath explicitly before running)
+if ([string]::IsNullOrWhiteSpace($originalPreStatePath)) {
+    if (-not [string]::IsNullOrWhiteSpace($preStatePath)) {
+        $originalPreStatePath = $preStatePath
+    }
+    else {
+        throw "ABORT (FAIL CLOSED): Set `$originalPreStatePath to the ORIGINAL Stage C JSON baseline (outputs\RMS_pre_adoption_state_<original_runTs>.json) before running recovery verification."
+    }
+}
+if ($originalPreStatePath -match '^<.*>$' -or -not (Test-Path -LiteralPath $originalPreStatePath -PathType Leaf)) {
+    throw "ABORT (FAIL CLOSED): Original Stage C JSON baseline file not found at '$originalPreStatePath'. Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+}
+$originalPreLogPath = if (-not [string]::IsNullOrWhiteSpace($preLog)) {
+    $preLog
+}
+else {
+    [System.IO.Path]::ChangeExtension($originalPreStatePath, '.txt')
+}
+
+# 2. Ensure Stage C RMS-FP-v2 helper definitions are loaded (on restarted session, load helper definitions ONLY without running Stage C snapshot/writes)
+if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $null -eq (Get-Command -Name 'Save-VerifiedEvidenceFile' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $script:RmsFingerprintVersion -ne 'RMS-FP-v2' -or
+    $null -eq $script:RmsExpectedTableColumns) {
+    $runbookFile = Join-Path $expectedRepoRoot 'RMS-BACKEND\Database\LIVE_ADOPTION_RUNBOOK.md'
+    if (-not (Test-Path -LiteralPath $runbookFile -PathType Leaf)) {
+        throw "ABORT (FAIL CLOSED): Cannot locate '$runbookFile' to reload Stage C RMS-FP-v2 helper definitions."
+    }
+    $utf8StrictLoad = New-Object System.Text.UTF8Encoding($false, $true)
+    $rbContent      = [System.IO.File]::ReadAllText($runbookFile, $utf8StrictLoad)
+    $rbBlocks       = [regex]::Matches($rbContent, '(?ms)^```powershell\r?\n(.*?)\r?\n```')
+    $stageCHelpers  = $null
+    foreach ($blk in $rbBlocks) {
+        $bText = $blk.Groups[1].Value
+        if ($bText -match '\$script:RmsFingerprintVersion\s*=\s*''RMS-FP-v2''' -and $bText -match 'function Save-VerifiedEvidenceFile') {
+            $sIdx = $bText.IndexOf('$script:RmsFingerprintVersion')
+            $eIdx = $bText.IndexOf('$runTs        = Get-Date')
+            if ($sIdx -ge 0 -and $eIdx -gt $sIdx) {
+                $stageCHelpers = $bText.Substring($sIdx, $eIdx - $sIdx)
+                break
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($stageCHelpers)) {
+        throw "ABORT (FAIL CLOSED): Failed to isolate Stage C RMS-FP-v2 helper definitions from '$runbookFile'."
+    }
+    if ($stageCHelpers -match '\bsqlcmd\b' -or $stageCHelpers -match 'Save-VerifiedEvidenceFile\s+-DestinationPath') {
+        throw "ABORT (FAIL CLOSED): Extracted Stage C helper slice unexpectedly contained execution statements; refusing to evaluate."
+    }
+    $parseTokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($stageCHelpers, [ref]$parseTokens, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0) {
+        throw "ABORT (FAIL CLOSED): Extracted Stage C helper definitions had $($parseErrors.Count) PowerShell parse error(s)."
+    }
+    Invoke-Expression $stageCHelpers
+}
+if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $null -eq (Get-Command -Name 'Save-VerifiedEvidenceFile' -CommandType Function -ErrorAction SilentlyContinue) -or
+    $script:RmsFingerprintVersion -ne 'RMS-FP-v2' -or
+    $null -eq $script:RmsExpectedTableColumns) {
+    throw "ABORT (FAIL CLOSED): Stage C RMS-FP-v2 helper functions are unavailable after reload check."
+}
+
+# 3. Load and strictly validate ORIGINAL Stage C baseline into immutable $originalPreState
+$recUtf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+try {
+    $origRaw  = [System.IO.File]::ReadAllText($originalPreStatePath, $recUtf8Strict)
+    $origJson = $origRaw | ConvertFrom-Json -ErrorAction Stop
+}
+catch {
+    throw "ABORT (FAIL CLOSED): Failed reading or deserializing original baseline '$originalPreStatePath' ($($_.Exception.Message)). Keep maintenance mode ENABLED."
+}
+
+if ($origJson.FingerprintVersion -ne 'RMS-FP-v2') {
+    throw "ABORT (FAIL CLOSED): Original baseline FingerprintVersion '$($origJson.FingerprintVersion)' is not 'RMS-FP-v2'. Refusing recovery parity verification against non-v2 baseline."
+}
+if ($null -eq $origJson.Meta -or $null -eq $origJson.Metrics -or $null -eq $origJson.Tables -or $null -eq $origJson.Sequences -or $null -eq $origJson.Ident) {
+    throw "ABORT (FAIL CLOSED): Original baseline '$originalPreStatePath' is missing required top-level section(s)."
+}
+
+$origParsed = [ordered]@{
+    FingerprintVersion = [string]$origJson.FingerprintVersion
+    Meta               = [ordered]@{}
+    Metrics            = [ordered]@{}
+    Tables             = [ordered]@{}
+    Sequences          = [ordered]@{}
+    Ident              = [ordered]@{}
+}
+$origJson.Meta.PSObject.Properties    | ForEach-Object { $origParsed.Meta[$_.Name] = [string]$_.Value }
+$origJson.Metrics.PSObject.Properties | ForEach-Object { $origParsed.Metrics[$_.Name] = [int]$_.Value }
+
+$origTableProps = @($origJson.Tables.PSObject.Properties)
+if ($origTableProps.Count -ne $script:RmsExpectedTableColumns.Count) {
+    throw "ABORT (FAIL CLOSED): Original baseline table count ($($origTableProps.Count)) does not match expected $($script:RmsExpectedTableColumns.Count)."
+}
+$origTotalCols = 0
+foreach ($prop in $origTableProps) {
+    $tName = $prop.Name
+    $tVal  = $prop.Value
+    if (-not $script:RmsExpectedTableColumns.Contains($tName)) {
+        throw "ABORT (FAIL CLOSED): Original baseline contains unexpected table '$tName'."
+    }
+    $expCols = $script:RmsExpectedTableColumns[$tName]
+    if ($null -eq $tVal -or
+        $null -eq $tVal.RowCount -or [int64]$tVal.RowCount -lt 0 -or
+        $null -eq $tVal.ColumnCount -or [int]$tVal.ColumnCount -ne $expCols -or
+        [string]$tVal.FormatVersion -ne 'RMS-FP-v2' -or
+        [string]$tVal.Sha256 -notmatch '^[0-9a-f]{64}$' -or
+        [string]$tVal.SchemaSha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "ABORT (FAIL CLOSED): Original baseline contains invalid RMS-FP-v2 fingerprint metadata for table '$tName'."
+    }
+    $origTotalCols += [int]$tVal.ColumnCount
+    $origParsed.Tables[$tName] = [ordered]@{
+        FormatVersion = [string]$tVal.FormatVersion
+        RowCount      = [int64]$tVal.RowCount
+        ColumnCount   = [int]$tVal.ColumnCount
+        Sha256        = [string]$tVal.Sha256
+        SchemaSha256  = [string]$tVal.SchemaSha256
+    }
+}
+if ($origTotalCols -ne 57) {
+    throw "ABORT (FAIL CLOSED): Original baseline column total ($origTotalCols) does not match expected 57."
+}
+
+$origSeqProps = @($origJson.Sequences.PSObject.Properties)
+foreach ($sp in $origSeqProps) {
+    $origParsed.Sequences[$sp.Name] = [long]$sp.Value
+}
+foreach ($reqSeq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
+    if (-not $origParsed.Sequences.Contains($reqSeq)) {
+        throw "ABORT (FAIL CLOSED): Original baseline missing required sequence '$reqSeq'."
+    }
+}
+if ($origParsed.Sequences.Count -ne 2) {
+    throw "ABORT (FAIL CLOSED): Original baseline sequence count ($($origParsed.Sequences.Count)) does not match expected 2."
+}
+$origJson.Ident.PSObject.Properties | ForEach-Object { $origParsed.Ident[$_.Name] = [long]$_.Value }
+if (-not $origParsed.Ident.Contains('Statuses')) {
+    throw "ABORT (FAIL CLOSED): Original baseline missing required IDENT.Statuses value."
+}
+
+# Preserve original baseline in an immutable ReadOnly variable (never touch $preState, $preLog, or $preStatePath)
+if ($null -ne (Get-Variable -Name 'originalPreState' -Scope Local -ErrorAction SilentlyContinue)) {
+    Remove-Variable -Name 'originalPreState' -Scope Local -Force
+}
+Set-Variable -Name 'originalPreState' -Value $origParsed -Option ReadOnly
+
+# 4. Capture restored database state into a NEW $restoredState variable
+$recoveryQuery = @"
+SET NOCOUNT ON;
+SELECT N'META|CapturedUtc|' + CONVERT(nvarchar(30), SYSUTCDATETIME(), 126)
+UNION ALL SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|UserAccess|' + user_access_desc FROM sys.databases WHERE name = N'RMS'
+UNION ALL SELECT N'META|EFHistory|' + ISNULL(CAST(OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') AS nvarchar(30)), N'NULL')
+UNION ALL SELECT N'METRIC|UserTables|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.tables WHERE is_ms_shipped = 0
+UNION ALL SELECT N'METRIC|DisabledOrUntrustedChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints WHERE is_disabled = 1 OR is_not_trusted = 1
+UNION ALL SELECT N'METRIC|DisabledTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE is_disabled = 1
+UNION ALL SELECT N'METRIC|TotalChecks|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.check_constraints
+UNION ALL SELECT N'METRIC|TotalTriggers|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.triggers WHERE parent_class = 1
+UNION ALL SELECT N'METRIC|ConvergedEmpIndexes|' + CAST(COUNT(*) AS nvarchar(30)) FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Employees') AND name IN (N'IX_Employees_DepartmentID', N'IX_Employees_ManagerId')
+UNION ALL SELECT N'SEQ|' + name + N'|' + CAST(CAST(current_value AS bigint) AS nvarchar(30)) FROM sys.sequences WHERE is_ms_shipped = 0
+UNION ALL SELECT N'IDENT|Statuses|' + ISNULL(CAST(CAST(IDENT_CURRENT(N'dbo.Statuses') AS bigint) AS nvarchar(30)), N'NULL');
+"@
+
+$recOut  = sqlcmd -S "(localdb)\MSSQLLocalDB" -d RMS -E -b -h -1 -W -Q $recoveryQuery 2>&1
+$recExit = $LASTEXITCODE
+if ($recExit -ne 0) {
+    $recOut | ForEach-Object { Write-Host $_ }
+    throw "ABORT (FAIL CLOSED): Recovery verification sqlcmd failed (exit code $recExit). Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+}
+
+$recLines = @($recOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })
+if ($recLines.Count -eq 0) {
+    throw "ABORT (FAIL CLOSED): Recovery verification SQL query returned empty output. Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+}
+
+$restoredState = [ordered]@{
+    FingerprintVersion = $script:RmsFingerprintVersion
+    Meta               = [ordered]@{}
+    Metrics            = [ordered]@{}
+    Tables             = [ordered]@{}
+    Sequences          = [ordered]@{}
+    Ident              = [ordered]@{}
+}
+
+foreach ($line in $recLines) {
+    $p = $line -split '\|'
+    switch ($p[0]) {
+        'META' {
+            if ($p.Count -ne 3 -or [string]::IsNullOrWhiteSpace($p[1]) -or [string]::IsNullOrWhiteSpace($p[2])) {
+                throw "ABORT (FAIL CLOSED): Recovery verification malformed META record '$line'."
+            }
+            if ($restoredState.Meta.Contains($p[1])) { throw "ABORT (FAIL CLOSED): Recovery verification duplicate META key '$($p[1])'." }
+            $restoredState.Meta[$p[1]] = $p[2]
+        }
+        'METRIC' {
+            if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
+                throw "ABORT (FAIL CLOSED): Recovery verification malformed METRIC record '$line'."
+            }
+            if ($restoredState.Metrics.Contains($p[1])) { throw "ABORT (FAIL CLOSED): Recovery verification duplicate METRIC key '$($p[1])'." }
+            $restoredState.Metrics[$p[1]] = [int]$p[2]
+        }
+        'SEQ' {
+            if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
+                throw "ABORT (FAIL CLOSED): Recovery verification malformed SEQ record '$line'."
+            }
+            if ($restoredState.Sequences.Contains($p[1])) { throw "ABORT (FAIL CLOSED): Recovery verification duplicate SEQ key '$($p[1])'." }
+            $restoredState.Sequences[$p[1]] = [long]$p[2]
+        }
+        'IDENT' {
+            if ($p.Count -ne 3 -or $p[2] -notmatch '^-?\d+$') {
+                throw "ABORT (FAIL CLOSED): Recovery verification malformed IDENT record '$line'."
+            }
+            if ($restoredState.Ident.Contains($p[1])) { throw "ABORT (FAIL CLOSED): Recovery verification duplicate IDENT key '$($p[1])'." }
+            $restoredState.Ident[$p[1]] = [long]$p[2]
+        }
+        default {
+            throw "ABORT (FAIL CLOSED): Recovery verification unexpected SQL output line '$line'."
+        }
+    }
+}
+
+$recFpConnString      = "Server=(localdb)\MSSQLLocalDB;Database=RMS;Integrated Security=True;ApplicationIntent=ReadOnly;Pooling=false;"
+$restoredState.Tables = Get-RmsAllTableFingerprints -ConnectionString $recFpConnString
+
+# 5. Compare restored database state against $originalPreState and required pre-adoption invariants
+$recFailures = @()
+if ([string]::IsNullOrWhiteSpace($restoredState.Meta['CapturedUtc'])) { $recFailures += "Missing restored META.CapturedUtc" }
+if ($restoredState.Meta['DatabaseState'] -ne 'ONLINE')     { $recFailures += "Expected DatabaseState=ONLINE, got '$($restoredState.Meta['DatabaseState'])'" }
+if ($restoredState.Meta['UserAccess'] -ne 'MULTI_USER')    { $recFailures += "Expected UserAccess=MULTI_USER, got '$($restoredState.Meta['UserAccess'])'" }
+if ($restoredState.Meta['EFHistory'] -ne 'NULL')           { $recFailures += "Expected EFHistory=NULL, got '$($restoredState.Meta['EFHistory'])'" }
+
+$expectedRestoredMetrics = [ordered]@{
+    UserTables                = 9
+    DisabledOrUntrustedChecks = 0
+    DisabledTriggers          = 0
+    TotalChecks               = 13
+    TotalTriggers             = 5
+    ConvergedEmpIndexes       = 0
+}
+foreach ($k in $expectedRestoredMetrics.Keys) {
+    if (-not $restoredState.Metrics.Contains($k)) {
+        $recFailures += "Missing restored METRIC.$k"
+    }
+    elseif ($restoredState.Metrics[$k] -ne $expectedRestoredMetrics[$k]) {
+        $recFailures += "METRIC.$k expected $($expectedRestoredMetrics[$k]), got $($restoredState.Metrics[$k])"
+    }
+}
+
+$tableComparisons   = [ordered]@{}
+$recTotalCols       = 0
+foreach ($tbl in @($script:RmsExpectedTableColumns.Keys | Sort-Object)) {
+    if (-not $originalPreState.Tables.Contains($tbl)) {
+        $recFailures += "Missing original baseline TABLE.$tbl record"
+        continue
+    }
+    if (-not $restoredState.Tables.Contains($tbl)) {
+        $recFailures += "Missing restored TABLE.$tbl fingerprint record"
+        continue
+    }
+    $origT = $originalPreState.Tables[$tbl]
+    $restT = $restoredState.Tables[$tbl]
+    $expC  = $script:RmsExpectedTableColumns[$tbl]
+
+    $verMatch    = ($restT.FormatVersion -eq $origT.FormatVersion -and $restT.FormatVersion -eq 'RMS-FP-v2')
+    $colMatch    = ($restT.ColumnCount -eq $origT.ColumnCount -and $restT.ColumnCount -eq $expC)
+    $rowMatch    = ($restT.RowCount -eq $origT.RowCount)
+    $dataMatch   = ($restT.Sha256 -match '^[0-9a-f]{64}$' -and $restT.Sha256 -eq $origT.Sha256)
+    $schemaMatch = ($restT.SchemaSha256 -match '^[0-9a-f]{64}$' -and $restT.SchemaSha256 -eq $origT.SchemaSha256)
+
+    if (-not $verMatch)    { $recFailures += "TABLE.$tbl FormatVersion mismatch: original=$($origT.FormatVersion), restored=$($restT.FormatVersion), expected=RMS-FP-v2" }
+    if (-not $colMatch)    { $recFailures += "TABLE.$tbl ColumnCount mismatch: original=$($origT.ColumnCount), restored=$($restT.ColumnCount), expected=$expC" }
+    if (-not $rowMatch)    { $recFailures += "TABLE.$tbl RowCount mismatch: original=$($origT.RowCount), restored=$($restT.RowCount)" }
+    if (-not $dataMatch)   { $recFailures += "TABLE.$tbl Sha256 mismatch: original=$($origT.Sha256), restored=$($restT.Sha256)" }
+    if (-not $schemaMatch) { $recFailures += "TABLE.$tbl SchemaSha256 mismatch: original=$($origT.SchemaSha256), restored=$($restT.SchemaSha256)" }
+
+    $recTotalCols += $restT.ColumnCount
+    $tableComparisons[$tbl] = [ordered]@{
+        OriginalFormatVersion = $origT.FormatVersion
+        RestoredFormatVersion = $restT.FormatVersion
+        OriginalRowCount      = $origT.RowCount
+        RestoredRowCount      = $restT.RowCount
+        OriginalColumnCount   = $origT.ColumnCount
+        RestoredColumnCount   = $restT.ColumnCount
+        OriginalSha256        = $origT.Sha256
+        RestoredSha256        = $restT.Sha256
+        DataSha256Match       = $dataMatch
+        OriginalSchemaSha256  = $origT.SchemaSha256
+        RestoredSchemaSha256  = $restT.SchemaSha256
+        SchemaSha256Match     = $schemaMatch
+    }
+}
+if ($restoredState.Tables.Count -ne $originalPreState.Tables.Count -or $restoredState.Tables.Count -ne $script:RmsExpectedTableColumns.Count) {
+    $recFailures += "Table fingerprint count mismatch: original=$($originalPreState.Tables.Count), restored=$($restoredState.Tables.Count), expected=$($script:RmsExpectedTableColumns.Count)"
+}
+if ($recTotalCols -ne 57) {
+    $recFailures += "Total restored column count mismatch: expected 57, got $recTotalCols"
+}
+
+$seqComparisons = [ordered]@{}
+foreach ($seq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
+    if (-not $restoredState.Sequences.Contains($seq)) {
+        $recFailures += "Missing restored SEQ.$seq"
+        $seqComparisons[$seq] = [ordered]@{ Original = $originalPreState.Sequences[$seq]; Restored = $null; Match = $false }
+    }
+    else {
+        $sMatch = ($restoredState.Sequences[$seq] -eq $originalPreState.Sequences[$seq])
+        if (-not $sMatch) {
+            $recFailures += "SEQ.$seq current_value mismatch: original=$($originalPreState.Sequences[$seq]), restored=$($restoredState.Sequences[$seq])"
+        }
+        $seqComparisons[$seq] = [ordered]@{ Original = $originalPreState.Sequences[$seq]; Restored = $restoredState.Sequences[$seq]; Match = $sMatch }
+    }
+}
+if ($restoredState.Sequences.Count -ne $originalPreState.Sequences.Count) {
+    $recFailures += "Sequence count mismatch: original=$($originalPreState.Sequences.Count), restored=$($restoredState.Sequences.Count)"
+}
+
+$identComparison = [ordered]@{}
+if (-not $restoredState.Ident.Contains('Statuses')) {
+    $recFailures += "Missing restored IDENT.Statuses"
+    $identComparison['Statuses'] = [ordered]@{ Original = $originalPreState.Ident['Statuses']; Restored = $null; Match = $false }
+}
+else {
+    $iMatch = ($restoredState.Ident['Statuses'] -eq $originalPreState.Ident['Statuses'])
+    if (-not $iMatch) {
+        $recFailures += "IDENT.Statuses mismatch: original=$($originalPreState.Ident['Statuses']), restored=$($restoredState.Ident['Statuses'])"
+    }
+    $identComparison['Statuses'] = [ordered]@{ Original = $originalPreState.Ident['Statuses']; Restored = $restoredState.Ident['Statuses']; Match = $iMatch }
+}
+
+if ($recFailures.Count -gt 0) {
+    Write-Host "RECOVERY PARITY VERIFICATION FAILURES:" -ForegroundColor Red
+    $recFailures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    throw "RECOVERY VERIFICATION ABORTED (FAIL CLOSED): $($recFailures.Count) discrepancy/discrepancies detected against original baseline '$originalPreStatePath'. Keep maintenance mode ENABLED, do NOT start RMS-BACKEND, do NOT reopen traffic, and escalate unresolved recovery failures."
+}
+
+# 6. Persist separate readback-verified recovery verification artifacts (NEVER modify original Stage C baseline)
+$recTs       = Get-Date -Format 'yyyyMMdd_HHmmss'
+$recJsonPath = Join-Path $outputsDir "RMS_recovery_verification_$recTs.json"
+$recTxtPath  = Join-Path $outputsDir "RMS_recovery_verification_$recTs.txt"
+
+$recoveryReport = [ordered]@{
+    Outcome                  = 'PASS'
+    FingerprintVersion       = $script:RmsFingerprintVersion
+    OriginalFingerprintVersion = $originalPreState.FingerprintVersion
+    OriginalBaselinePaths    = [ordered]@{
+        PreStateJson = $originalPreStatePath
+        PreLogText   = $originalPreLogPath
+    }
+    OriginalCapturedUtc      = $originalPreState.Meta['CapturedUtc']
+    RestoredCapturedUtc      = $restoredState.Meta['CapturedUtc']
+    VerificationCompletedUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    RestoredDatabaseState    = $restoredState.Meta['DatabaseState']
+    RestoredUserAccess       = $restoredState.Meta['UserAccess']
+    RestoredEFHistory        = $restoredState.Meta['EFHistory']
+    StructuralMetrics        = $restoredState.Metrics
+    TotalTablesVerified      = $restoredState.Tables.Count
+    TotalColumnsVerified     = $recTotalCols
+    TableComparisons         = $tableComparisons
+    SequenceComparisons      = $seqComparisons
+    IdentityComparisons      = $identComparison
+}
+
+$recJsonContent = $recoveryReport | ConvertTo-Json -Depth 8
+$recTxtLines = @(
+    "RECOVERY_VERIFICATION|OUTCOME=PASS|FP_VERSION=$($script:RmsFingerprintVersion)",
+    "ORIGINAL_BASELINE_JSON|$originalPreStatePath",
+    "ORIGINAL_BASELINE_TXT|$originalPreLogPath",
+    "ORIGINAL_CAPTURED_UTC|$($originalPreState.Meta['CapturedUtc'])",
+    "RESTORED_CAPTURED_UTC|$($restoredState.Meta['CapturedUtc'])",
+    "DATABASE_STATE|$($restoredState.Meta['DatabaseState'])|USER_ACCESS|$($restoredState.Meta['UserAccess'])|EF_HISTORY|$($restoredState.Meta['EFHistory'])",
+    "TOTAL_TABLES|$($restoredState.Tables.Count)|TOTAL_COLUMNS|$recTotalCols"
+)
+foreach ($k in $restoredState.Metrics.Keys) {
+    $recTxtLines += "METRIC|$k|$($restoredState.Metrics[$k])"
+}
+foreach ($tbl in $tableComparisons.Keys) {
+    $tc = $tableComparisons[$tbl]
+    $recTxtLines += "TABLE_PARITY|$tbl|ROWS=$($tc.RestoredRowCount)|COLS=$($tc.RestoredColumnCount)|VER=$($tc.RestoredFormatVersion)|DATA_MATCH=$($tc.DataSha256Match)|SCHEMA_MATCH=$($tc.SchemaSha256Match)|ORIG_SHA256=$($tc.OriginalSha256)|REST_SHA256=$($tc.RestoredSha256)|ORIG_SCHEMA=$($tc.OriginalSchemaSha256)|REST_SCHEMA=$($tc.RestoredSchemaSha256)"
+}
+foreach ($seq in $seqComparisons.Keys) {
+    $sc = $seqComparisons[$seq]
+    $recTxtLines += "SEQ_PARITY|$seq|ORIG=$($sc.Original)|REST=$($sc.Restored)|MATCH=$($sc.Match)"
+}
+$recTxtLines += "IDENT_PARITY|Statuses|ORIG=$($identComparison['Statuses'].Original)|REST=$($identComparison['Statuses'].Restored)|MATCH=$($identComparison['Statuses'].Match)"
+$recTxtContent = $recTxtLines -join [Environment]::NewLine
+
+Save-VerifiedEvidenceFile -DestinationPath $recJsonPath -Content $recJsonContent
+Save-VerifiedEvidenceFile -DestinationPath $recTxtPath  -Content $recTxtContent
+
+# Additional JSON deserialization readback verification on finalized recovery report
+$recJsonVerify = [System.IO.File]::ReadAllText($recJsonPath, $recUtf8Strict) | ConvertFrom-Json -ErrorAction Stop
+if ($recJsonVerify.Outcome -ne 'PASS' -or
+    $recJsonVerify.FingerprintVersion -ne 'RMS-FP-v2' -or
+    [int]$recJsonVerify.TotalTablesVerified -ne 9 -or
+    [int]$recJsonVerify.TotalColumnsVerified -ne 57) {
+    throw "ABORT (FAIL CLOSED): Finalized recovery verification JSON '$recJsonPath' failed readback structure validation. Keep maintenance mode ENABLED."
+}
+
+Write-Host $recTxtContent
+Write-Host "RECOVERY VERIFICATION PASS: Restored RMS database matched the original RMS-FP-v2 baseline across all SQL metrics, 9 tables / 57 columns (data & schema SHA-256), both sequences, and Statuses identity. Separate recovery evidence saved and readback-verified ($recJsonPath, $recTxtPath); original baseline untouched ($originalPreStatePath)." -ForegroundColor Green
+```
+
+   - **Recovery Success Gate:** The restored `RMS` database may be considered ready for Step 4 (application restart) **only after** all six conditions pass: (1) SQL state assertions pass (`ONLINE`, `MULTI_USER`, `EFHistory = NULL`, `UserTables = 9`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 0`), (2) all 9 `RMS-FP-v2` table data SHA-256 fingerprints match the original Stage C baseline, (3) all 9 schema SHA-256 fingerprints and 57 column counts match, (4) both sequences match, (5) `Statuses` identity matches, and (6) separate recovery verification evidence (`RMS_recovery_verification_<timestamp>.json` and `.txt`) is saved and readback-verified without altering the original Stage C baseline. If **any** check fails, keep maintenance mode active, do **not** start `RMS-BACKEND`, do **not** reopen traffic, and escalate unresolved recovery failures.
+4. **Reopen the application (ONLY after Recovery Verification PASS):** Start `RMS-BACKEND`, confirm clean startup and run Stage K smoke checks (Phase K.1 strictly read-only, plus optional Phase K.2 if authorized), exit maintenance mode, and archive both the original Stage C baseline (`$originalPreStatePath`) and the separate recovery verification report (`$recJsonPath`, `$recTxtPath`) alongside the rollback root cause before scheduling any retry.
