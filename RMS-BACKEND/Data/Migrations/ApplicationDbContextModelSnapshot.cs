@@ -17,7 +17,7 @@ namespace RMS_BACKEND.Data.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.2")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
@@ -105,14 +105,16 @@ namespace RMS_BACKEND.Data.Migrations
                     b.HasIndex("Code")
                         .IsUnique();
 
-                    b.HasIndex("DepartmentID");
+                    b.HasIndex("DepartmentID")
+                        .HasDatabaseName("IX_Employees_DepartmentID");
 
-                    b.HasIndex("EmployeeLevelId");
-
-                    b.HasIndex("ManagerId");
+                    b.HasIndex("ManagerId")
+                        .HasDatabaseName("IX_Employees_ManagerId");
 
                     b.ToTable("Employees", t =>
                         {
+                            t.HasCheckConstraint("CK_RMS_Employees_EmploymentDate", "[DateOfEmployment] <= CONVERT(date, GETDATE())");
+
                             t.HasCheckConstraint("CK_RMS_Employees_ManagerNotSelf", "[ManagerId] IS NULL OR [ManagerId] <> [Id]");
 
                             t.HasCheckConstraint("CK_RMS_Employees_PasswordNotEmpty", "LEN(LTRIM(RTRIM([Password]))) > 0");
@@ -139,6 +141,25 @@ namespace RMS_BACKEND.Data.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("EmployeeLevels");
+                });
+
+            modelBuilder.Entity("RMS_BACKEND.Models.LoginAttempt", b =>
+                {
+                    b.Property<byte[]>("AccountHash")
+                        .HasColumnType("varbinary(32)");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("WindowStartUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("AccountHash");
+
+                    b.ToTable("LoginAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_LoginAttempts_Count", "[AttemptCount] BETWEEN 0 AND 6");
+                        });
                 });
 
             modelBuilder.Entity("RMS_BACKEND.Models.MedicalDocument", b =>
@@ -178,9 +199,8 @@ namespace RMS_BACKEND.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("TransactionId");
-
-                    b.HasIndex("UploadedByEmployeeId");
+                    b.HasIndex("TransactionId")
+                        .HasDatabaseName("IX_MedicalDocuments_TransactionId");
 
                     b.ToTable("MedicalDocuments", t =>
                         {
@@ -220,11 +240,6 @@ namespace RMS_BACKEND.Data.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("ActorEmployeeId");
-
-                    b.HasIndex("TransactionId")
-                        .HasDatabaseName("IX_RequestDecisionAudit_TransactionId1");
 
                     b.HasIndex("TransactionId", "OccurredUtc")
                         .HasDatabaseName("IX_RequestDecisionAudit_TransactionId");
@@ -302,10 +317,6 @@ namespace RMS_BACKEND.Data.Migrations
                         .HasColumnType("int");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("SubstituteEmployeeId");
-
-                    b.HasIndex("TransactionTypesID");
 
                     b.HasIndex("StatusID", "StartDate")
                         .HasDatabaseName("IX_RMS_Transactions_Status_Start");

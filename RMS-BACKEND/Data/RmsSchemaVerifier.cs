@@ -167,6 +167,12 @@ public static partial class RmsSchemaVerifier
         new("Transactions", "IX_RMS_Transactions_Status_Start", false, "StatusID,StartDate", "EmployeeId,EndDate")
     ];
 
+    private static readonly IndexSpec[] ExpectedConvergenceIndexes =
+    [
+        new("Employees", "IX_Employees_DepartmentID", false, "DepartmentID", ""),
+        new("Employees", "IX_Employees_ManagerId", false, "ManagerId", "")
+    ];
+
     private static readonly DefaultSpec[] ExpectedDefaults =
     [
         new("Employees", "EmployeeRole", "((0))"),
@@ -224,7 +230,19 @@ public static partial class RmsSchemaVerifier
         (5, "Unpaid Leave", 1.00m, 0)
     ];
 
-    public static async Task<IReadOnlyList<string>> VerifyAsync(ApplicationDbContext db)
+    /// <summary>Verifies the full converged RMS target schema (including post-convergence indexes and rejecting unapproved indexes).</summary>
+    public static Task<IReadOnlyList<string>> VerifyAsync(ApplicationDbContext db) =>
+        VerifyInternalAsync(db, requireConvergedIndexes: true);
+
+    /// <summary>Explicit alias for full converged RMS target schema verification.</summary>
+    public static Task<IReadOnlyList<string>> VerifyConvergedAsync(ApplicationDbContext db) =>
+        VerifyInternalAsync(db, requireConvergedIndexes: true);
+
+    /// <summary>Verifies the pre-convergence legacy RMS baseline before recording the initial migration history row.</summary>
+    public static Task<IReadOnlyList<string>> VerifyBaselineAsync(ApplicationDbContext db) =>
+        VerifyInternalAsync(db, requireConvergedIndexes: false);
+
+    private static async Task<IReadOnlyList<string>> VerifyInternalAsync(ApplicationDbContext db, bool requireConvergedIndexes)
     {
         var errors = new List<string>();
         var conn = db.Database.GetDbConnection();
@@ -330,17 +348,20 @@ public static partial class RmsSchemaVerifier
                     errors.Add($"Check constraint {spec.Name} on dbo.{spec.Table} definition mismatch: expected '{spec.NormalizedDefinition}', found '{check.Definition}'.");
             }
 
-            // 6. Required Indexes & 7. Employees.Code Uniqueness
+            // 6. Required & Converged Indexes, Unapproved Index Guard, & 7. Employees.Code Uniqueness
             var actualIndexes = await LoadIndexesAsync(CreateCmd);
-            foreach (var spec in ExpectedRequiredIndexes)
+            var approvedIndexSpecs = ExpectedRequiredIndexes.Concat(ExpectedConvergenceIndexes).ToArray();
+            foreach (var spec in approvedIndexSpecs)
             {
                 if (!actualTables.Contains(spec.Table)) continue;
+                var isBaselineRequired = ExpectedRequiredIndexes.Contains(spec);
                 var idx = actualIndexes.FirstOrDefault(i =>
                     string.Equals(i.Table, spec.Table, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(i.Name, spec.Name, StringComparison.OrdinalIgnoreCase));
                 if (idx is null)
                 {
-                    errors.Add($"Missing required index {spec.Name} on dbo.{spec.Table}.");
+                    if (isBaselineRequired || requireConvergedIndexes)
+                        errors.Add($"Missing required index {spec.Name} on dbo.{spec.Table}.");
                     continue;
                 }
                 if (idx.IsUnique != spec.IsUnique)
@@ -351,6 +372,22 @@ public static partial class RmsSchemaVerifier
                     errors.Add($"Index {spec.Name} on dbo.{spec.Table} included columns mismatch: expected ({spec.IncludedColumns}), found ({idx.IncludedColumns}).");
                 if (!string.Equals(idx.FilterDefinition ?? "", spec.FilterDefinition ?? "", StringComparison.OrdinalIgnoreCase))
                     errors.Add($"Index {spec.Name} on dbo.{spec.Table} filter mismatch: expected '{spec.FilterDefinition ?? ""}', found '{idx.FilterDefinition ?? ""}'.");
+            }
+
+            foreach (var idx in actualIndexes)
+            {
+                if (!ExpectedTables.Contains(idx.Table, StringComparer.OrdinalIgnoreCase) || idx.IsPrimaryKey)
+                    continue;
+                var isEmployeesCodeUnique = string.Equals(idx.Table, "Employees", StringComparison.OrdinalIgnoreCase)
+                    && idx.IsUnique
+                    && string.IsNullOrEmpty(idx.FilterDefinition)
+                    && string.Equals(idx.KeyColumns, "Code", StringComparison.OrdinalIgnoreCase);
+                if (isEmployeesCodeUnique) continue;
+                var isApproved = approvedIndexSpecs.Any(s =>
+                    string.Equals(s.Table, idx.Table, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.Name, idx.Name, StringComparison.OrdinalIgnoreCase));
+                if (!isApproved)
+                    errors.Add($"Unexpected index {idx.Name} on dbo.{idx.Table}.");
             }
 
             if (actualTables.Contains("Employees"))

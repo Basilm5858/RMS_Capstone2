@@ -8,6 +8,7 @@ namespace RMS_BACKEND.Data;
 public static class RmsMigrationRunner
 {
     public const string InitialMigrationId = "20261125205907_InitialRmsSchema";
+    public const string ConvergenceMigrationId = "20261126160943_ConvergeRmsSchema";
 
     public static void ValidateLocalDevelopmentTarget(string connectionString, bool isDevelopment, bool allowDisposableDatabase = false)
     {
@@ -60,7 +61,7 @@ public static class RmsMigrationRunner
             if (!adoptExistingBaseline)
                 throw new InvalidOperationException($"Existing database contains {userObjectCount} user schema object(s) with no EF history. Review the backup and schema inventory, then rerun with --apply-migrations --adopt-existing-baseline if this is the legacy RMS database. The initial migration will not be executed.");
 
-            var errors = await RmsSchemaVerifier.VerifyAsync(db);
+            var errors = await RmsSchemaVerifier.VerifyBaselineAsync(db);
             if (errors.Count != 0)
                 throw new InvalidOperationException("Baseline adoption refused:\n - " + string.Join("\n - ", errors));
 
