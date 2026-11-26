@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Conventions;
 using RMS_BACKEND.Models;
 
 namespace RMS_BACKEND.Data
@@ -16,8 +17,16 @@ namespace RMS_BACKEND.Data
         public DbSet<TransactionType> TransactionTypes { get; set; }
         public DbSet<Transaction> Transactions { get; set; }
         public DbSet<AuthSession> AuthSessions { get; set; }
+        public DbSet<LoginAttempt> LoginAttempts { get; set; }
         public DbSet<MedicalDocument> MedicalDocuments { get; set; }
         public DbSet<RequestDecisionAudit> RequestDecisionAudit { get; set; }
+
+        protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
+        {
+            base.ConfigureConventions(configurationBuilder);
+            // Require every non-PK index to be declared explicitly so unreviewed FK convention indexes cannot drift between fresh and legacy databases.
+            configurationBuilder.Conventions.Remove(typeof(ForeignKeyIndexConvention));
+        }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -30,10 +39,13 @@ namespace RMS_BACKEND.Data
                 entity.HasKey(e => e.Id);
                 entity.Property(e => e.Id).ValueGeneratedNever();
                 entity.HasIndex(e => e.Code).IsUnique();
+                entity.HasIndex(e => e.DepartmentID).HasDatabaseName("IX_Employees_DepartmentID");
+                entity.HasIndex(e => e.ManagerId).HasDatabaseName("IX_Employees_ManagerId");
                 entity.Property(e => e.EmployeeRole).HasDefaultValue(EmployeeRole.Employee);
                 entity.Property(e => e.IsDeleted).HasDefaultValue(false);
                 entity.ToTable(t =>
                 {
+                    t.HasCheckConstraint("CK_RMS_Employees_EmploymentDate", "[DateOfEmployment] <= CONVERT(date, GETDATE())");
                     t.HasCheckConstraint("CK_RMS_Employees_ManagerNotSelf", "[ManagerId] IS NULL OR [ManagerId] <> [Id]");
                     t.HasCheckConstraint("CK_RMS_Employees_Role", "[EmployeeRole] IN (0,1)");
                     t.HasCheckConstraint("CK_RMS_Employees_PasswordNotEmpty", "LEN(LTRIM(RTRIM([Password]))) > 0");
@@ -132,13 +144,25 @@ namespace RMS_BACKEND.Data
                     .OnDelete(DeleteBehavior.Restrict);
             });
 
+            modelBuilder.Entity<LoginAttempt>(entity =>
+            {
+                entity.ToTable("LoginAttempts", t =>
+                {
+                    t.HasCheckConstraint("CK_LoginAttempts_Count", "[AttemptCount] BETWEEN 0 AND 6");
+                });
+                entity.HasKey(l => l.AccountHash);
+                entity.Property(l => l.AccountHash).HasColumnType("varbinary(32)").ValueGeneratedNever();
+                entity.Property(l => l.WindowStartUtc).HasColumnType("datetime2").IsRequired();
+                entity.Property(l => l.AttemptCount).HasColumnType("int").IsRequired();
+            });
+
             modelBuilder.Entity<MedicalDocument>(entity =>
             {
                 entity.HasKey(d => d.Id);
                 entity.Property(d => d.Id).ValueGeneratedNever();
                 entity.Property(d => d.Sha256).HasColumnType("varbinary(32)");
                 entity.Property(d => d.Content).HasColumnType("varbinary(max)");
-                entity.HasIndex(d => d.TransactionId);
+                entity.HasIndex(d => d.TransactionId).HasDatabaseName("IX_MedicalDocuments_TransactionId");
                 entity.ToTable(t =>
                 {
                     t.HasCheckConstraint("CK_MedicalDocuments_Size", "[SizeBytes] > 0 AND [SizeBytes] <= 10485760");
@@ -154,7 +178,6 @@ namespace RMS_BACKEND.Data
             {
                 entity.HasKey(a => a.Id);
                 entity.Property(a => a.Id).ValueGeneratedNever();
-                entity.HasIndex(a => a.TransactionId);
                 entity.HasIndex(a => new { a.TransactionId, a.OccurredUtc })
                     .HasDatabaseName("IX_RequestDecisionAudit_TransactionId");
                 entity.ToTable(t =>
