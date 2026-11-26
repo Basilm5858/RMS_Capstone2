@@ -1027,16 +1027,23 @@ Write-Host "Stage I PASS: Both migration rows verified and idempotent no-op re-r
   - Second `--apply-migrations` exits `0`, does not log `Applying migration` (`20402`), and confirms `No migrations were applied` (`20405`).
 - **Abort condition:** Non-zero exit code, missing/extra migration rows, any migration applied during the re-run, or missing no-op confirmation. **Do not reopen writes; investigate or execute Section 2 Recovery Plan.**
 
-### Stage J — Programmatically Verify Post-Adoption State & Pre/Post Data Preservation
+### Stage J — Run Read-Only Structural Verifier & Programmatically Verify Post-Adoption State
 
-#### Full Structural Verifier Status (`RmsSchemaVerifier.VerifyConvergedAsync`): **NOT AVAILABLE via Existing CLI**
+Stage J enforces **two mandatory, complementary verification layers** while maintenance mode remains active. Both layers must succeed before `$postLog` is written, Stage J reports PASS, or Stage K begins:
 
-- Inspection of `RMS-BACKEND/Program.cs` confirms the only supported backend CLI flags are `--provision-initial-hr`, `--seed-demo-data`, and `--apply-migrations` (with `--adopt-existing-baseline` / `--allow-disposable-database`).
-- **No documented, read-only CLI entry point currently exists to invoke `RmsSchemaVerifier.VerifyConvergedAsync` against `RMS`.**
-- Stage J therefore verifies database state, exact migration history rows, table count, check-constraint enabled/trusted counts, trigger enabled counts, the 2 converged employee indexes, all 9 table row counts and checksums, both sequence values, and `Statuses` identity against Stage C—**it does NOT perform full 57-column / PK / FK / check-definition / trigger-body / lookup-row structural verifier validation.**
-- **Readiness Blocker:** Absence of an existing read-only CLI entry point for `RmsSchemaVerifier.VerifyConvergedAsync` is an **unresolved live-adoption readiness blocker** unless either (a) a reviewed read-only verifier CLI switch is added in a separate backend change, or (b) operations formally accepts the Stage J SQL verification scope below.
+1. **Full structural verification (`RmsSchemaVerifier.VerifyConvergedAsync` via `--verify-converged-schema`):**
+   - Command: `dotnet run --project RMS-BACKEND -- --verify-converged-schema`
+   - **Strictly read-only:** Dispatched before migration, adoption, seeding, and HTTP startup paths in `Program.cs`. Executes only `RmsSchemaVerifier.VerifyConvergedAsync` (22 read-only `SELECT` queries covering all 9 tables, 57 columns, 9 PKs, 12 FKs, 13 check constraints, 3 defaults, 0 computed columns, 2 sequences, 5 trigger bodies, 18 lookup seed rows, `Employees(Code)` uniqueness, the 8 converged indexes, and unknown-object rejection). It **does not** repair, adopt, migrate, seed, or start the HTTP server.
+   - **Exit code contract:**
+     - `0`: Zero structural verification errors (`VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).` on stdout).
+     - `1`: Structural verification errors (`VERIFY_CONVERGED_SCHEMA FAIL: ...` on stderr) or database connection/verification error (`VERIFY_CONVERGED_SCHEMA ERROR: ...` on stderr).
+     - `2`: Invalid or contradictory CLI arguments (`VERIFY_CONVERGED_SCHEMA FAILED: ...` on stderr; mutually exclusive with `--apply-migrations`, `--adopt-existing-baseline`, `--allow-disposable-database`, `--provision-initial-hr`, `--seed-demo-data`, or any extra argument).
+   - **Explicit target configuration required:** Because `--verify-converged-schema` verifies whichever database `ConnectionStrings:DefaultConnection` resolves to, Stage J explicitly configures and validates `ConnectionStrings__DefaultConnection` for `(localdb)\MSSQLLocalDB`, `Database=RMS`, Windows Integrated Security (`Trusted_Connection=True`), and aborts if the target points to any disposable `RMS_EF_Test_*` or non-`RMS` database.
+2. **SQL-level data preservation & state parity verification:**
+   - Captures the structured post-adoption SQL snapshot and programmatically asserts `ONLINE`, `MULTI_USER`, exact 2 `__EFMigrationsHistory` rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, and 100% pre/post equality against Stage C (`$preState`) across all 9 table counts/checksums, both sequence `current_value`s, and `Statuses` identity.
 
 ```powershell
+# 1. Confirm prerequisite session variables, repository root, outputs directory, and explicit RMS connection target
 if ([string]::IsNullOrWhiteSpace($runTs)) {
     throw "ABORT: `$runTs is not set in this PowerShell session. Run Stage C in this same session (or explicitly set `$runTs and reload `$preStatePath) before Stage J."
 }
@@ -1056,12 +1063,60 @@ if ($null -eq $preState) {
 }
 
 $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
-$outputsDir       = Join-Path $expectedRepoRoot 'outputs'
+$currentDir       = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+if (-not $currentDir.Equals($expectedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+    -not (Test-Path -LiteralPath (Join-Path $currentDir '.git'))) {
+    throw "ABORT (FAIL CLOSED): Stage J must run from the RMS Git repository root '$expectedRepoRoot' (current directory: '$currentDir')."
+}
+$outputsDir = Join-Path $expectedRepoRoot 'outputs'
 if (-not (Test-Path -LiteralPath $outputsDir -PathType Container)) {
     throw "ABORT: Expected outputs directory '$outputsDir' does not exist."
 }
 $postLog = Join-Path $outputsDir "RMS_post_adoption_state_$runTs.txt"
 
+# Explicitly configure and validate the target DefaultConnection (never rely silently on ambient environment variables)
+$targetVerifyCs = "Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;Connect Timeout=30"
+$csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($targetVerifyCs)
+if (-not $csb.DataSource.Equals('(localdb)\MSSQLLocalDB', [System.StringComparison]::OrdinalIgnoreCase) -or
+    -not $csb.InitialCatalog.Equals('RMS', [System.StringComparison]::Ordinal) -or
+    $csb.InitialCatalog.StartsWith('RMS_EF_Test_', [System.StringComparison]::OrdinalIgnoreCase) -or
+    -not $csb.IntegratedSecurity -or
+    -not [string]::IsNullOrWhiteSpace($csb.UserID) -or
+    -not [string]::IsNullOrWhiteSpace($csb.Password)) {
+    throw "ABORT (FAIL CLOSED): Verification connection target must be (localdb)\MSSQLLocalDB, Database=RMS, Windows Integrated Security."
+}
+
+# 2. Execute mandatory read-only structural verifier (RmsSchemaVerifier.VerifyConvergedAsync)
+Write-Host "Running read-only structural verifier against $($csb.DataSource) / Database=$($csb.InitialCatalog) (Integrated Security)..."
+$priorEnvDefaultConn = $env:ConnectionStrings__DefaultConnection
+$structOut  = $null
+$structExit = -1
+try {
+    $env:ASPNETCORE_ENVIRONMENT               = 'Development'
+    $env:ConnectionStrings__DefaultConnection = $targetVerifyCs
+    $structOut  = dotnet run --project RMS-BACKEND -- --verify-converged-schema 2>&1
+    $structExit = $LASTEXITCODE
+}
+finally {
+    if ($null -eq $priorEnvDefaultConn) {
+        Remove-Item Env:\ConnectionStrings__DefaultConnection -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:ConnectionStrings__DefaultConnection = $priorEnvDefaultConn
+    }
+}
+
+$structOut | ForEach-Object { Write-Host $_ }
+if ($structExit -ne 0) {
+    throw "ABORT: Stage J read-only structural verifier (--verify-converged-schema) failed (exit code $structExit). Post-adoption log was NOT written. Do NOT reopen writes; inspect diagnostics above or execute Section 2 Recovery Plan."
+}
+$structText = ($structOut | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+if ($structText -notmatch 'VERIFY_CONVERGED_SCHEMA PASS') {
+    throw "ABORT: Stage J read-only structural verifier exited 0 but did not emit 'VERIFY_CONVERGED_SCHEMA PASS'. Post-adoption log was NOT written."
+}
+Write-Host "Layer 1/2 PASS: Full structural verification (RmsSchemaVerifier.VerifyConvergedAsync) passed with 0 errors." -ForegroundColor Green
+
+# 3. Capture SQL post-adoption snapshot (data counts, checksums, sequences, identity, constraints, triggers, history)
 $postQuery = @"
 SET NOCOUNT ON;
 SELECT N'META|DatabaseState|' + state_desc FROM sys.databases WHERE name = N'RMS'
@@ -1098,6 +1153,7 @@ if ($postLines.Count -eq 0) {
     throw "ABORT: Stage J post-adoption verification returned empty output. Post-adoption log was NOT written."
 }
 
+# 4. Validate all Stage C/J metric, row-count, checksum, sequence, identity, and migration-history assertions
 $postState = @{
     Meta      = @{}
     History   = @()
@@ -1217,17 +1273,26 @@ elseif ($postState.Ident['Statuses'] -ne $preState.Ident['Statuses']) {
 if ($postFailures.Count -gt 0) {
     Write-Host "Stage J pre/post comparison failures:" -ForegroundColor Red
     $postFailures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
-    throw "ABORT: Stage J post-adoption verification failed ($($postFailures.Count) discrepancy/discrepancies). Post-adoption log was NOT written. Do NOT reopen writes; execute Section 2 Recovery Plan."
+    throw "ABORT: Stage J SQL post-adoption verification failed ($($postFailures.Count) discrepancy/discrepancies). Post-adoption log was NOT written. Do NOT reopen writes; execute Section 2 Recovery Plan."
 }
 
-$postText = $postLines -join [Environment]::NewLine
+# 5. Write accepted post-adoption log ONLY after BOTH structural verification and SQL assertions succeed
+$postText = @(
+    "STRUCTURAL_VERIFIER|TARGET=$($csb.DataSource)/$($csb.InitialCatalog)|EXIT=$structExit|RESULT=VERIFY_CONVERGED_SCHEMA PASS"
+) + $postLines -join [Environment]::NewLine
 Set-Content -LiteralPath $postLog -Value $postText -Encoding UTF8
 Write-Host $postText
-Write-Host "Stage J PASS (SQL metrics & pre/post data parity verified; note: full RmsSchemaVerifier.VerifyConvergedAsync CLI is NOT AVAILABLE). Log saved to $postLog." -ForegroundColor Green
+Write-Host "Layer 2/2 PASS: SQL-level metrics and pre/post data/sequence/identity parity verified." -ForegroundColor Green
+
+# 6. Overall Stage J PASS only after both mandatory layers succeed
+Write-Host "Stage J PASS: Both full structural verification (RmsSchemaVerifier.VerifyConvergedAsync) and SQL-level pre/post data verification passed. Log saved to $postLog." -ForegroundColor Green
 ```
 
-- **Expected output:** Every programmatic assertion passes (`ONLINE`, `MULTI_USER`, exact 2 history rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, 100% pre/post equality on all 9 table counts/checksums, both sequences, and `Statuses` identity) and `$postLog` is written.
-- **Abort condition:** Missing `$preState`, non-zero `sqlcmd` exit code, malformed output, or any metric/history/table/sequence/identity discrepancy. **Post-adoption log is not written; do not reopen writes; execute Section 2 Recovery Plan.**
+- **Expected output:**
+  - Read-only structural verifier (`dotnet run --project RMS-BACKEND -- --verify-converged-schema` against `(localdb)\MSSQLLocalDB` / `Database=RMS`) exits `0` and emits `VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).`
+  - Every SQL programmatic assertion passes (`ONLINE`, `MULTI_USER`, exact 2 history rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, 100% pre/post equality on all 9 table counts/checksums, both sequences, and `Statuses` identity).
+  - `$postLog` is written and green `Stage J PASS` prints only after both layers succeed.
+- **Abort condition:** Wrong repository root or invalid connection target, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, missing `$preState`, non-zero `sqlcmd` exit code, malformed output, or any metric/history/table/sequence/identity discrepancy. **Post-adoption log is not written; do not reopen writes; execute Section 2 Recovery Plan.**
 
 ### Stage K — Run Application Smoke Tests
 
