@@ -69,6 +69,12 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
+if (RmsSchemaVerificationCli.ShouldHandle(args))
+{
+    Environment.ExitCode = await RmsSchemaVerificationCli.RunAsync(args, app.Services);
+    return;
+}
+
 if (args.Contains("--provision-initial-hr", StringComparer.Ordinal))
 {
     await InitialAdminProvisioner.RunAsync(app.Services);
