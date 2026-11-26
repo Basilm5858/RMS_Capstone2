@@ -21,6 +21,8 @@ public sealed class TransactionRequestValidator(
 
         var type = await db.TransactionTypes.AsNoTracking().FirstOrDefaultAsync(t => t.Id == typeId);
         if (type is null) throw new ArgumentException("Unknown leave type");
+        if (type.Id == 4)
+            throw new ArgumentException("Bonus leave must be granted through an authorized HR workflow and cannot be self-requested");
 
         if (substituteId.HasValue)
         {
@@ -48,18 +50,30 @@ public sealed class TransactionRequestValidator(
 
         if (type.Sign >= 0) return;
 
-        var proposed = new Transaction { StartDate = startDay, EndDate = end.Date };
-        var requestedDays = -calculations.CalculateLeaveDays(proposed, type);
-        var balance = await balances.GetLeaveBalanceAsync(employee.Id, end.Date);
-        var pending = await db.Transactions.AsNoTracking()
-            .Include(t => t.TransactionType)
-            .Where(t => t.EmployeeId == employee.Id && t.Id != excludeTransactionId &&
-                (t.StatusID == TransactionStatus.Pending || t.StatusID == TransactionStatus.PendingHR) &&
-                t.StartDate < endExclusive)
-            .ToListAsync();
-        var reservedDays = pending.Sum(t =>
-            Math.Max(0, -calculations.CalculateLeaveDays(t, t.TransactionType!)));
-        if (requestedDays + reservedDays > balance.LeaveBalance + 0.00001)
-            throw new ArgumentException("Insufficient available leave balance");
+        for (var year = startDay.Year; year <= end.Date.Year; year++)
+        {
+            var yearStart = new DateTime(year, 1, 1);
+            var yearEnd = new DateTime(year, 12, 31);
+            var segmentStart = startDay > yearStart ? startDay : yearStart;
+            var segmentEnd = end.Date < yearEnd ? end.Date : yearEnd;
+            var requestedDays = -calculations.CalculateBalanceImpact(
+                new Transaction { StartDate = segmentStart, EndDate = segmentEnd }, type);
+            var balance = await balances.GetLeaveBalanceAsync(employee.Id, segmentEnd);
+            var pending = await db.Transactions.AsNoTracking()
+                .Include(t => t.TransactionType)
+                .Where(t => t.EmployeeId == employee.Id && t.Id != excludeTransactionId &&
+                    (t.StatusID == TransactionStatus.Pending || t.StatusID == TransactionStatus.PendingHR) &&
+                    t.StartDate < yearEnd.AddDays(1) && t.EndDate >= yearStart)
+                .ToListAsync();
+            var reservedDays = pending.Sum(t =>
+            {
+                var pendingStart = t.StartDate.Date > yearStart ? t.StartDate.Date : yearStart;
+                var pendingEnd = t.EndDate.Date < yearEnd ? t.EndDate.Date : yearEnd;
+                return Math.Max(0, -calculations.CalculateBalanceImpact(
+                    new Transaction { StartDate = pendingStart, EndDate = pendingEnd }, t.TransactionType!));
+            });
+            if (requestedDays + reservedDays > balance.LeaveBalance + 0.00001)
+                throw new ArgumentException("Insufficient available leave balance");
+        }
     }
 }

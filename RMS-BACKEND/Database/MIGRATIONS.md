@@ -25,6 +25,7 @@ Run every script with `sqlcmd -S '(localdb)\MSSQLLocalDB' -d RMS -E -b -i '<scri
 | `006_login_attempt_guard.sql` | Shared account-rate-limit counters | Refuses rollback with counters present |
 | `007_request_decision_audit.sql` | Approver/rejecter identity and status transition trail | Refuses rollback with decisions present |
 | `008_manager_hierarchy.sql` | Rejects multi-level manager cycles (preflight and trigger) | Drops only the new trigger; keeps employee relationships |
+| `010_leave_policy_and_response_message.sql` | Expands `Transactions.ResponseMessage` to 1,000 characters and corrects Unpaid Leave to neutral balance impact | Restore the verified pre-migration backup if rollback is required |
 
 The verified backup immediately before `007` is `C:/Users/workstation/AppData/Local/RMS-Repair-Backups/RMS_20261005_pre_decision_audit.bak`. Its `RESTORE VERIFYONLY WITH CHECKSUM` succeeded. Existing historical approvals cannot be attributed to an actor retrospectively, so `007` intentionally leaves them unchanged; newly processed decisions receive audit rows. A `RESTORE VERIFYONLY` is not a restore drill. A complete restore drill still requires a separately authorized isolated database.
 

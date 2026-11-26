@@ -104,7 +104,7 @@ namespace RMS_BACKEND.Services
                 var clippedStart = transaction.StartDate.Date < yearStart ? yearStart : transaction.StartDate.Date;
                 var clippedEnd = transaction.EndDate.Date > yearEnd ? yearEnd : transaction.EndDate.Date;
                 var clipped = new Transaction { StartDate = clippedStart, EndDate = clippedEnd };
-                var days = _calculationService.CalculateLeaveDays(clipped, transaction.TransactionType);
+                var days = _calculationService.CalculateBalanceImpact(clipped, transaction.TransactionType);
                 if (days < 0) totalApprovedLeaveDays -= days;
                 if (days > 0) totalBonusDays += days;
             }

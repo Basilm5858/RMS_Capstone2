@@ -74,7 +74,7 @@ BEGIN
         SubstituteEmployeeId INT NULL,
         LeaveRationale NVARCHAR(500),
         StatusID INT NOT NULL,
-        ResponseMessage NVARCHAR(500),
+        ResponseMessage NVARCHAR(1000),
         CreationDate DATETIME2 NOT NULL DEFAULT GETDATE(),
         ResponseDate DATETIME2 NULL,
         FOREIGN KEY (EmployeeId) REFERENCES Employees(Id),
@@ -118,7 +118,7 @@ FROM (VALUES
     (2, N'Annual Leave', CAST(1.0 AS decimal(5,2)), -1),
     (3, N'Half Day', CAST(0.5 AS decimal(5,2)), -1),
     (4, N'Bonus Leave', CAST(1.0 AS decimal(5,2)), 1),
-    (5, N'Unpaid Leave', CAST(1.0 AS decimal(5,2)), -1)) v(Id, TransactionTypeName, Unit, Sign)
+    (5, N'Unpaid Leave', CAST(1.0 AS decimal(5,2)), 0)) v(Id, TransactionTypeName, Unit, Sign)
 WHERE NOT EXISTS (SELECT 1 FROM TransactionTypes t WHERE t.Id = v.Id);
 GO
 

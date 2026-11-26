@@ -42,27 +42,34 @@ public static class DemoDataSeeder
     public static int PlannedRequestCount => Requests.Length;
     public static IReadOnlyList<string> PlannedEmployeeCodes => Employees.Select(employee => employee.Code).ToArray();
 
-    public static void ValidateTarget(string connectionString, bool isDevelopment)
+    public static void ValidateTarget(string connectionString, bool isDevelopment, bool allowDisposableDatabase = false)
     {
         var builder = new SqlConnectionStringBuilder(connectionString);
         if (!isDevelopment)
             throw new InvalidOperationException("Demo seeding is restricted to the Development environment.");
+        var allowedCatalog = string.Equals(builder.InitialCatalog, "RMS", StringComparison.OrdinalIgnoreCase)
+            || (allowDisposableDatabase
+                && builder.InitialCatalog.StartsWith("RMS_EF_Test_", StringComparison.OrdinalIgnoreCase)
+                && builder.IntegratedSecurity);
         if (!string.Equals(builder.DataSource, @"(localdb)\MSSQLLocalDB", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(builder.InitialCatalog, "RMS", StringComparison.OrdinalIgnoreCase))
+            !allowedCatalog)
             throw new InvalidOperationException("Demo seeding is restricted to (localdb)\\MSSQLLocalDB / RMS.");
     }
 
-    public static async Task RunAsync(IServiceProvider services)
+    public static async Task RunAsync(IServiceProvider services, string? nonInteractivePassword = null, bool allowDisposableDatabase = false)
     {
         using var scope = services.CreateScope();
         var environment = scope.ServiceProvider.GetRequiredService<IHostEnvironment>();
         var configuration = scope.ServiceProvider.GetRequiredService<IConfiguration>();
         var connectionString = configuration.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("DefaultConnection is missing.");
-        ValidateTarget(connectionString, environment.IsDevelopment());
+        ValidateTarget(connectionString, environment.IsDevelopment(), allowDisposableDatabase);
 
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        if (!string.Equals(db.Database.GetDbConnection().Database, "RMS", StringComparison.Ordinal))
+        var databaseName = db.Database.GetDbConnection().Database;
+        var allowedDatabase = string.Equals(databaseName, "RMS", StringComparison.Ordinal)
+            || (allowDisposableDatabase && databaseName.StartsWith("RMS_EF_Test_", StringComparison.OrdinalIgnoreCase));
+        if (!allowedDatabase)
             throw new InvalidOperationException("Demo seeding is restricted to RMS.");
 
         await EnsurePrerequisitesAsync(db);
@@ -72,9 +79,19 @@ public static class DemoDataSeeder
 
         if (existing.Count == 0)
         {
-            if (Console.IsInputRedirected)
-                throw new InvalidOperationException("An interactive console is required to set the demo password.");
-            var password = ReadAndConfirmPassword();
+            string password;
+            if (!string.IsNullOrEmpty(nonInteractivePassword))
+            {
+                if (nonInteractivePassword.Length is < 9 or > 128)
+                    throw new InvalidOperationException("Demo password must be 9–128 characters.");
+                password = nonInteractivePassword;
+            }
+            else
+            {
+                if (Console.IsInputRedirected)
+                    throw new InvalidOperationException("An interactive console is required to set the demo password.");
+                password = ReadAndConfirmPassword();
+            }
             await CreateEmployeesAsync(db, password);
             existing = await db.Employees.Where(e => Employees.Select(seed => seed.Code).Contains(e.Code))
                 .ToDictionaryAsync(e => e.Code, StringComparer.Ordinal);
@@ -82,7 +99,7 @@ public static class DemoDataSeeder
 
         var transactionService = scope.ServiceProvider.GetRequiredService<ITransactionService>();
         await CreateMissingPendingRequestsAsync(db, transactionService, existing);
-        Console.WriteLine($"Demo seed complete: {existing.Count} demo accounts and {Requests.Length} planned pending requests. Passwords were not displayed.");
+        Console.WriteLine($"Demo seed complete: {existing.Count} demo accounts and {Requests.Length} planned requests. Passwords were not displayed.");
         foreach (var employee in Employees)
             Console.WriteLine($"{employee.Code} — {(employee.IsManager ? "Manager" : "Employee")}");
     }
@@ -91,10 +108,11 @@ public static class DemoDataSeeder
     {
         var hasQuality = await db.Statuses.AnyAsync(s => s.Id == 7 && s.StatusType == "Department");
         var hasPending = await db.Statuses.AnyAsync(s => s.Id == TransactionStatus.Pending && s.StatusType == "TransactionStatus");
+        var hasApproved = await db.Statuses.AnyAsync(s => s.Id == TransactionStatus.ApprovedByHR && s.StatusType == "TransactionStatus");
         var hasLevel = await db.EmployeeLevels.AnyAsync(l => l.Id == 2);
         var requiredTypes = new[] { 2, 3, 4, 5 };
         var availableTypes = await db.TransactionTypes.Where(t => requiredTypes.Contains(t.Id)).Select(t => t.Id).ToListAsync();
-        if (!hasQuality || !hasPending || !hasLevel || availableTypes.Count != requiredTypes.Length)
+        if (!hasQuality || !hasPending || !hasApproved || !hasLevel || availableTypes.Count != requiredTypes.Length)
             throw new InvalidOperationException("Required RMS lookup data is missing; run the documented database setup first.");
     }
 
@@ -137,18 +155,84 @@ public static class DemoDataSeeder
     private static async Task CreateMissingPendingRequestsAsync(ApplicationDbContext db, ITransactionService service,
         IReadOnlyDictionary<string, Employee> employees)
     {
+        Employee? hrActor = null;
         foreach (var seed in Requests)
         {
-            var rationale = $"{Marker} Pending {seed.Scenario}";
+            var rationale = seed.TypeId == 4
+                ? $"{Marker} Administrative {seed.Scenario}"
+                : $"{Marker} Pending {seed.Scenario}";
+            var legacyRationale = $"{Marker} Pending {seed.Scenario}";
             var employee = employees[seed.EmployeeCode];
-            if (await db.Transactions.AnyAsync(t => t.EmployeeId == employee.Id && t.LeaveRationale == rationale)) continue;
+            if (await db.Transactions.AnyAsync(t => t.EmployeeId == employee.Id
+                && (t.LeaveRationale == rationale || t.LeaveRationale == legacyRationale))) continue;
             var start = DateTime.Today.AddDays(seed.StartOffsetDays);
+            var end = DateTime.Today.AddDays(seed.EndOffsetDays);
+            if (seed.TypeId == 4)
+            {
+                hrActor ??= await db.Employees.AsNoTracking()
+                    .Where(e => e.DepartmentID == DepartmentConstants.HR && !e.IsDeleted)
+                    .OrderBy(e => e.Id)
+                    .FirstOrDefaultAsync()
+                    ?? throw new InvalidOperationException("Seeding administrative bonus leave requires an active HR account.");
+                await CreateSeededBonusGrantAsync(db, hrActor, employee, start, end, rationale);
+                continue;
+            }
+
             await service.CreateTransactionAsync(employee.Id, new DTOs.CreateTransactionRequestDto
             {
-                TransactionTypesID = seed.TypeId, StartDate = start, EndDate = DateTime.Today.AddDays(seed.EndOffsetDays),
+                TransactionTypesID = seed.TypeId, StartDate = start, EndDate = end,
                 LeaveRationale = rationale
             });
         }
+    }
+
+    // Seed-only administrative path for Bonus Leave (Type 4), which cannot be self-requested by employees.
+    private static async Task CreateSeededBonusGrantAsync(ApplicationDbContext db, Employee hrActor, Employee recipient,
+        DateTime start, DateTime end, string rationale)
+    {
+        if (hrActor.Id == recipient.Id)
+            throw new InvalidOperationException("An HR actor cannot self-grant seeded bonus leave.");
+        if (end.Date < start.Date)
+            throw new InvalidOperationException("Seeded bonus leave end date must be on or after start date.");
+
+        var activeStatuses = new[] { TransactionStatus.Pending, TransactionStatus.PendingHR, TransactionStatus.ApprovedByHR };
+        var startDay = start.Date;
+        var endExclusive = end.Date.AddDays(1);
+        var overlaps = await db.Transactions.AsNoTracking().AnyAsync(t =>
+            t.EmployeeId == recipient.Id && activeStatuses.Contains(t.StatusID)
+            && t.StartDate < endExclusive && t.EndDate >= startDay);
+        if (overlaps)
+            throw new InvalidOperationException("Seeded bonus leave overlaps an existing active request.");
+
+        const string grantMessage = "Seeded HR administrative bonus leave grant";
+        await using var dbTransaction = await db.Database.BeginTransactionAsync();
+        var nextId = await SequenceIdAllocator.NextTransactionIdAsync(db);
+        db.Transactions.Add(new Transaction
+        {
+            Id = nextId,
+            EmployeeId = recipient.Id,
+            TransactionTypesID = 4,
+            StartDate = startDay,
+            EndDate = end.Date,
+            LeaveRationale = rationale,
+            StatusID = TransactionStatus.ApprovedByHR,
+            CreationDate = DateTime.Now,
+            ResponseDate = DateTime.Now,
+            ResponseMessage = grantMessage
+        });
+        db.RequestDecisionAudit.Add(new RequestDecisionAudit
+        {
+            Id = Guid.NewGuid(),
+            TransactionId = nextId,
+            ActorEmployeeId = hrActor.Id,
+            Action = "Approve",
+            FromStatusId = TransactionStatus.Pending,
+            ToStatusId = TransactionStatus.ApprovedByHR,
+            OccurredUtc = DateTime.UtcNow,
+            ResponseMessage = grantMessage
+        });
+        await db.SaveChangesAsync();
+        await dbTransaction.CommitAsync();
     }
 
     private static string ReadAndConfirmPassword()
