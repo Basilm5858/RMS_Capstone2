@@ -43,10 +43,59 @@ The `--allow-disposable-database` switch exists solely for isolated validation d
 ## Rollback policy
 
 - `20261125205907_InitialRmsSchema` represents an existing RMS schema baseline.
-- It is **intentionally non-reversible**: `Down()` fails immediately with `NotSupportedException` before generating any destructive SQL operations.
-- **`dotnet ef database update 0` is prohibited** against any RMS database.
+- `20261126160943_ConvergeRmsSchema` reconciles pre-existing RMS baseline objects (`LoginAttempts`, `CK_RMS_Employees_EmploymentDate`, `IX_Employees_DepartmentID`, `IX_Employees_ManagerId`) across fresh and adopted-legacy paths.
+- Both migrations are **intentionally non-reversible**: their `Down()` methods fail immediately with `NotSupportedException` before generating any destructive SQL operations (so rollback can never drop pre-existing baseline tables, constraints, or indexes).
+- **`dotnet ef database update 0` (or downgrading past `20261126160943_ConvergeRmsSchema`) is prohibited** against any RMS database.
 - **Recovery must use a verified backup and restore procedure:** restore a verified `COPY_ONLY, CHECKSUM` backup to an isolated database first, review the data gap, and obtain explicit approval before replacing any live database.
 - **Forward corrective migrations** are the supported schema-change strategy for all subsequent schema updates.
+
+## Phase 2 Schema Convergence & Ownership Boundaries
+
+Both fresh EF databases and adopted legacy RMS databases converge through `20261126160943_ConvergeRmsSchema` to one identical logical schema.
+
+### Schema ownership split
+
+- **EF Core model-managed (`ApplicationDbContext` + `ApplicationDbContextModelSnapshot`):**
+  - All 9 tables (including `dbo.LoginAttempts` via `RMS_BACKEND.Models.LoginAttempt`; runtime throttling writes remain atomic raw SQL in `LoginAttemptGuard.cs`), all 57 columns, all 9 primary keys, all 12 foreign keys (`NO_ACTION`), all 13 check constraints (including `CK_RMS_Employees_EmploymentDate` and `CK_LoginAttempts_Count`), all 3 column defaults, unfiltered `Employees(Code)` uniqueness, and all 8 approved nonclustered indexes.
+  - `ForeignKeyIndexConvention` is explicitly removed in `ApplicationDbContext.ConfigureConventions` so every non-PK index must be declared intentionally via `.HasIndex(...)`.
+- **Intentionally SQL-managed (created in `20261125205907_InitialRmsSchema` and structurally verified by `RmsSchemaVerifier`):**
+  - 2 SQL Server sequences (`dbo.RMS_EmployeeIdSequence`, `dbo.RMS_TransactionIdSequence`).
+  - 5 integrity triggers (`trg_RMS_Employees_DepartmentDomain`, `trg_RMS_Employees_NoManagerCycle`, `trg_RMS_Statuses_ReferencedDomain`, `trg_RMS_Transactions_NoOverlap`, `trg_RMS_Transactions_StatusDomain`).
+  - 18 static lookup seed rows (`EmployeeLevels` 2, `Statuses` 11, `TransactionTypes` 5).
+
+### Converged index decisions
+
+| Index | Table | Decision | Rationale |
+| --- | --- | --- | --- |
+| `IX_Employees_ManagerId` | `Employees` | **Keep (both paths)** | Heavily queried by manager team views, subordinate checks, leave balances, dashboard manager filters, and hierarchy cycle trigger. |
+| `IX_Employees_DepartmentID` | `Employees` | **Keep (both paths)** | Frequently queried by substitute lookup, department leave balances, department transaction/dashboard filters, and status-domain trigger. |
+| `IX_RequestDecisionAudit_TransactionId1` | `RequestDecisionAudit` | **Remove** | Strictly redundant duplicate of leading key `TransactionId` in `IX_RequestDecisionAudit_TransactionId (TransactionId, OccurredUtc)`. |
+| `IX_Employees_EmployeeLevelId` | `Employees` | **Remove** | Unused by queries; 2-value low cardinality. |
+| `IX_MedicalDocuments_UploadedByEmployeeId` | `MedicalDocuments` | **Remove** | Unused by queries; employees are soft-deleted. |
+| `IX_RequestDecisionAudit_ActorEmployeeId` | `RequestDecisionAudit` | **Remove** | Unused by queries; write overhead on audit appends. |
+| `IX_Transactions_SubstituteEmployeeId` | `Transactions` | **Remove** | Unused by queries; nullable FK on highest-write table. |
+| `IX_Transactions_TransactionTypesID` | `Transactions` | **Remove** | Unused by queries; 5-value low cardinality on highest-write table. |
+
+### Legacy vs. EF physical constraint name strategy
+
+Physical names for legacy PKs (`PK__*`), legacy FKs (`FK__Employees__*`, `FK__Transacti__*`, `FK_AuthSessions_Employees`), and `Employees.Code` uniqueness (`UQ__Employee__*` vs. EF `IX_Employees_Code`) are intentionally **not** cosmetically renamed. Any future migration that alters or drops a pre-existing FK, PK, or unique constraint must resolve its physical name from SQL Server catalog views (`sys.foreign_keys` + `sys.foreign_key_columns`, `sys.key_constraints`, `sys.indexes` + `sys.index_columns` + `sys.columns`) by logical `(parent_table, column, referenced_table)` rather than hardcoding EF convention names:
+
+```sql
+-- Example metadata-based FK lookup pattern for future migrations
+DECLARE @fk sysname;
+SELECT @fk = fk.name
+FROM sys.foreign_keys fk
+JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+WHERE OBJECT_SCHEMA_NAME(fk.parent_object_id) = N'dbo'
+  AND OBJECT_NAME(fk.parent_object_id) = N'AuthSessions'
+  AND COL_NAME(fkc.parent_object_id, fkc.parent_column_id) = N'EmployeeId'
+  AND OBJECT_NAME(fk.referenced_object_id) = N'Employees';
+IF @fk IS NOT NULL
+BEGIN
+    DECLARE @sql nvarchar(max) = N'ALTER TABLE [dbo].[AuthSessions] DROP CONSTRAINT ' + QUOTENAME(@fk) + N';';
+    EXEC sp_executesql @sql;
+END
+```
 
 Before a schema/data migration, take a `COPY_ONLY` backup with `CHECKSUM`, note employee/transaction counts and key relationships, and verify the backup. The pre-repair backup is stored outside OneDrive at `C:/Users/workstation/AppData/Local/RMS-Repair-Backups/RMS_20261004_pre_repair.bak`; `RESTORE VERIFYONLY WITH CHECKSUM` succeeded. That check validates backup readability, **not** a complete restore. A restore drill needs an isolated authorized database, which is outside the current `RMS`-only test authorization.
 

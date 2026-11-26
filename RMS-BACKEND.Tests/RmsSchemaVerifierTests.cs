@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using RMS_BACKEND.Data;
 using Xunit;
 
@@ -38,7 +39,8 @@ public sealed class RmsSchemaVerifierTests(VerifierDatabaseFixture fixture) : IC
         }
         finally
         {
-            await tx.RollbackAsync();
+            if (tx.GetDbTransaction().Connection is not null)
+                await tx.RollbackAsync();
         }
     }
 
@@ -292,5 +294,18 @@ public sealed class RmsSchemaVerifierTests(VerifierDatabaseFixture fixture) : IC
             "CREATE SCHEMA audit;",
             "CREATE TABLE audit.ExternalAuditLog (Id int NOT NULL PRIMARY KEY);");
         Assert.Contains(otherSchemaErrors, e => e.Contains("Unexpected table audit.ExternalAuditLog", StringComparison.Ordinal));
+    }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_missing_converged_index_and_unapproved_stray_index()
+    {
+        var missingErrors = await VerifyAfterRolledBackMutationAsync(
+            "DROP INDEX IX_Employees_ManagerId ON dbo.Employees;");
+        Assert.Contains(missingErrors, e => e.Contains("Missing required index IX_Employees_ManagerId on dbo.Employees", StringComparison.Ordinal));
+
+        var strayErrors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE NONCLUSTERED INDEX IX_RequestDecisionAudit_TransactionId1 ON dbo.RequestDecisionAudit (TransactionId);");
+        Assert.Contains(strayErrors, e => e.Contains("Unexpected index IX_RequestDecisionAudit_TransactionId1 on dbo.RequestDecisionAudit", StringComparison.Ordinal));
     }
 }
