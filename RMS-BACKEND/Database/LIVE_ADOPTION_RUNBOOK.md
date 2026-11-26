@@ -31,7 +31,7 @@ Abort the live adoption immediately and keep maintenance mode active (do **not**
 4. **Unexpected schema changes:**
    - Pre-adoption `dbo.__EFMigrationsHistory` already exists (`EFHistory <> NULL`), or pre-adoption table/constraint/trigger/index counts deviate from the expected baseline (`TotalChecks = 13`, `TotalTriggers = 5`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `ConvergedEmpIndexes = 0`).
    - Post-adoption schema contains unexpected DDL changes beyond `dbo.__EFMigrationsHistory`, `IX_Employees_DepartmentID`, and `IX_Employees_ManagerId`, or any check constraint becomes disabled/untrusted or any trigger becomes disabled.
-5. **Missing or unverified recovery backup:** Either the fresh post-quiesce primary backup or the second independent off-project backup copy is missing, has not passed `RESTORE VERIFYONLY WITH CHECKSUM` in the current change window, or the operator attempts to rely only on the earlier Phase 3 test backup (`RMS_pre_live_adoption_20261126_191403.bak`).
+5. **Missing or unverified recovery backup:** Either the fresh post-quiesce primary backup or the second independent off-project backup copy is missing, has not passed `RESTORE VERIFYONLY WITH CHECKSUM` in the current change window, fails Stage D physical backup independence verification (including shared physical disk with the repository or any RMS data/log file volume unless explicitly overridden with documented risk acceptance), or the operator attempts to rely only on the earlier Phase 3 test backup (`RMS_pre_live_adoption_20261126_191403.bak`).
 
 ---
 
@@ -404,9 +404,18 @@ Take a **brand-new** backup of the quiesced `RMS` database immediately prior to 
   1. An **external physical drive** (e.g., mounted USB/external SSD such as `E:\RMS_Backups`), or
   2. **Network backup storage** (e.g., a dedicated UNC share on a separate host such as `\\backup-host\RMS_Backups`).
 - **Fail-closed physical storage independence rules:**
-  - A separate folder—or even a separate drive letter/partition—on the **same physical disk** as the repository and LocalDB data files is **not** equivalent to independent physical storage (a single physical disk failure, controller fault, or local volume corruption destroys both copies together).
-  - For **local drive destinations**, the script queries `Get-Partition` for **both** the repository drive and the backup drive. If **either** query fails, or if **either** drive cannot be mapped to a physical `DiskNumber`, the script **aborts immediately (fail closed)**—never warning and continuing. If both map to the same physical disk, the script aborts unless `$AllowSamePhysicalDiskOverride = $true` is explicitly set with documented risk acceptance.
-  - For **UNC network destinations**, a UNC path alone does **not** prove physical independence (for example, a loopback share such as `\\localhost\...` or `\\<this-host>\...` can point to the same local disk). The script rejects local-host UNC paths and requires explicit operator confirmation (`$ConfirmUncIsIndependentStorage = $true`) that the UNC share is hosted on physically separate network backup storage.
+  - A separate folder—or even a separate drive letter/partition—on the **same physical disk** as the repository **or any RMS database data/transaction-log file** is **not** equivalent to independent physical storage (a single physical disk failure, controller fault, or local volume corruption destroys both copies together).
+  - Stage D first queries `sys.master_files` from `master` for `DB_ID(N'RMS')` to capture the exact `physical_name` of **every** RMS data (`ROWS`) and transaction-log (`LOG`) file, confirms every file path is available, maps each local file path to its hosting volume/drive letter, and resolves the physical `DiskNumber` via `Get-Partition` for **every** RMS database-file volume as well as the repository drive.
+  - For **local drive destinations**, the script also resolves the backup destination's physical `DiskNumber` via `Get-Partition` and compares it against **both** the repository drive **and every RMS database data/log file volume**.
+  - Stage D **aborts immediately (fail closed)** if **any** of the following occurs:
+    - The `sys.master_files` query fails (`$LASTEXITCODE -ne 0`), returns zero files, or does not return both data (`ROWS`) and transaction-log (`LOG`) files.
+    - Any RMS database file path is unavailable or inaccessible.
+    - Any local file path (repository, RMS database file, or local backup destination) cannot be mapped to a physical volume/drive letter.
+    - Any required `Get-Partition` / `DiskNumber` query fails or returns no physical `DiskNumber`.
+    - The backup destination shares a physical disk with the repository drive or with **any** RMS database data/log file.
+    - Physical storage independence cannot be established for any reason.
+  - **Explicit risk-acceptance override (`$AllowSamePhysicalDiskOverride`):** Preserved solely for emergency cases where a shared physical disk has been positively identified and no external drive or network share is available. Setting `$AllowSamePhysicalDiskOverride = $true` **overrides the physical independence requirement**; it does **not** bypass unavailable database file paths, unmappable volumes, or failed `sys.master_files` / `Get-Partition` queries, and **must never be mistaken for a successful independent-backup verification** (the script emits a warning rather than a PASS status).
+  - For **UNC network destinations**, a UNC path alone does **not** prove physical independence (for example, a loopback share such as `\\localhost\...` or `\\<this-host>\...` can point to the same local disk, or a remote host could also host active SQL data files). The script rejects local-host UNC paths and any UNC host already hosting an RMS database file, and requires explicit operator confirmation (`$ConfirmUncIsIndependentStorage = $true`) that the UNC share resides on physically separate network backup storage **and that the remote host does not store the database's active (or only active) data/log files**.
 
 ```powershell
 $bakTs = Get-Date -Format 'yyyyMMdd_HHmmss'
@@ -416,11 +425,13 @@ $primaryBak = Join-Path (Get-Location) "outputs\RMS_live_adoption_$bakTs.bak"
 # Prefer an external physical drive (e.g. "E:\RMS_Backups") or network backup storage (e.g. "\\backup-host\RMS_Backups").
 $externalDir = "<REQUIRED_EXTERNAL_OR_NETWORK_BACKUP_DIR>"
 
-# For UNC destinations ONLY: set to $true ONLY after verifying the remote share resides on independent physical backup storage.
+# For UNC destinations ONLY: set to $true ONLY after verifying the remote share resides on independent physical backup storage
+# AND that the remote host does NOT store the RMS database's active (or only active) data/log files.
 $ConfirmUncIsIndependentStorage = $false
 
-# Keep $false so a folder or partition on the same physical disk is rejected automatically.
-# Only set $true with explicit documented risk acceptance if no external drive or network share is available.
+# Keep $false so a folder or partition sharing a physical disk with the repository OR any RMS data/log file is rejected automatically.
+# Setting $true EXPLICITLY OVERRIDES the physical independence requirement with documented risk acceptance;
+# it NEVER constitutes a successful independent-backup verification and never bypasses failed metadata/disk queries.
 $AllowSamePhysicalDiskOverride = $false
 
 if ([string]::IsNullOrWhiteSpace($externalDir) -or $externalDir -match '^<.*>$') {
@@ -436,7 +447,113 @@ if ($resolvedExternal.StartsWith($repoRoot, [System.StringComparison]::OrdinalIg
     throw "ABORT: External backup path ($resolvedExternal) must be OUTSIDE the project directory ($repoRoot)."
 }
 
-# Fail-closed physical storage independence check
+# Helper: resolve physical DiskNumber(s) for a local drive letter via Get-Partition (fail closed on any error)
+function Get-DrivePhysicalDiskNumbers {
+    param(
+        [Parameter(Mandatory = $true)][string]$DriveLetter,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    try {
+        $parts = @(Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop)
+    }
+    catch {
+        throw "ABORT (FAIL CLOSED): Failed to query physical disk for $Label (Drive ${DriveLetter}:) via Get-Partition ($($_.Exception.Message)). Do NOT proceed without verified physical storage independence."
+    }
+    $diskNums = @($parts | Where-Object { $null -ne $_.DiskNumber } | Select-Object -ExpandProperty DiskNumber -Unique)
+    if ($diskNums.Count -eq 0) {
+        throw "ABORT (FAIL CLOSED): $Label (Drive ${DriveLetter}:) could not be mapped to a physical DiskNumber."
+    }
+    return $diskNums
+}
+
+# 1. Query sys.master_files from master to identify every physical data (ROWS) and log (LOG) file hosting RMS
+$dbFilesQuery = @"
+SET NOCOUNT ON;
+DECLARE @DbId int = DB_ID(N'RMS');
+IF @DbId IS NULL
+BEGIN
+    RAISERROR(N'Database RMS was not found in sys.master_files.', 16, 1);
+    RETURN;
+END;
+SELECT type_desc + N'|' + physical_name
+FROM sys.master_files
+WHERE database_id = @DbId
+ORDER BY file_id;
+"@
+
+$dbFilesOut = sqlcmd -S "(localdb)\MSSQLLocalDB" -d master -E -b -h -1 -W -Q $dbFilesQuery 2>&1
+$dbFilesExit = $LASTEXITCODE
+if ($dbFilesExit -ne 0) {
+    $dbFilesOut | ForEach-Object { Write-Host $_ }
+    throw "ABORT (FAIL CLOSED): Stage D sys.master_files query for DB_ID(N'RMS') failed (exit code $dbFilesExit). Cannot establish physical storage hosting RMS database files."
+}
+
+$dbFileRecords = @()
+foreach ($rawLine in @($dbFilesOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })) {
+    $parts = $rawLine -split '\|', 2
+    if ($parts.Count -ne 2 -or [string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
+        throw "ABORT (FAIL CLOSED): Unexpected sys.master_files output '$rawLine'. Cannot establish physical storage for RMS database files."
+    }
+    $fileType = $parts[0].Trim()
+    $physPath = $parts[1].Trim()
+    $normPath = $physPath -replace '^\\\\\?\\(?=[A-Za-z]:\\)', ''
+
+    if (-not (Test-Path -LiteralPath $normPath -PathType Leaf)) {
+        throw "ABORT (FAIL CLOSED): RMS database file path reported by sys.master_files is unavailable or inaccessible: '$physPath' ($fileType). Independence cannot be established."
+    }
+
+    if ($normPath.StartsWith('\\')) {
+        $fileUncHost = ($normPath.TrimStart('\') -split '\\')[0]
+        if ([string]::IsNullOrWhiteSpace($fileUncHost)) {
+            throw "ABORT (FAIL CLOSED): Could not determine UNC host for RMS database file '$physPath' ($fileType). Independence cannot be established."
+        }
+        $dbFileRecords += [PSCustomObject]@{
+            FileType     = $fileType
+            PhysicalName = $physPath
+            StorageKind  = 'UNC'
+            DriveLetter  = $null
+            UncHost      = $fileUncHost
+            DiskNumbers  = @()
+        }
+    }
+    else {
+        $fileRoot = [System.IO.Path]::GetPathRoot($normPath)
+        if ($fileRoot -notmatch '^[A-Za-z]:\\?$') {
+            throw "ABORT (FAIL CLOSED): Local RMS database file path '$physPath' ($fileType) could not be mapped to a physical volume/drive letter (root='$fileRoot'). Independence cannot be established."
+        }
+        $fileDrive = $fileRoot.Substring(0, 1).ToUpperInvariant()
+        $fileDisks = @(Get-DrivePhysicalDiskNumbers -DriveLetter $fileDrive -Label "RMS $fileType file '$physPath'")
+        $dbFileRecords += [PSCustomObject]@{
+            FileType     = $fileType
+            PhysicalName = $physPath
+            StorageKind  = 'Local'
+            DriveLetter  = $fileDrive
+            UncHost      = $null
+            DiskNumbers  = $fileDisks
+        }
+    }
+}
+
+if ($dbFileRecords.Count -eq 0) {
+    throw "ABORT (FAIL CLOSED): sys.master_files returned zero files for database RMS. Independence cannot be established."
+}
+if (-not ($dbFileRecords | Where-Object { $_.FileType -ieq 'ROWS' }) -or
+    -not ($dbFileRecords | Where-Object { $_.FileType -ieq 'LOG' })) {
+    throw "ABORT (FAIL CLOSED): sys.master_files for RMS did not return both data (ROWS) and transaction-log (LOG) files. Independence cannot be established."
+}
+
+Write-Host "Captured RMS database files and physical disk mapping (from sys.master_files):"
+$dbFileRecords | Select-Object FileType, StorageKind, DriveLetter, @{ N = 'DiskNumbers'; E = { $_.DiskNumbers -join ',' } }, PhysicalName | Format-Table -AutoSize
+
+# 2. Resolve repository drive physical DiskNumber(s) (fail closed on any error)
+$repoRootPath = [System.IO.Path]::GetPathRoot($repoRoot)
+if ($repoRootPath -notmatch '^[A-Za-z]:\\?$') {
+    throw "ABORT (FAIL CLOSED): Could not resolve a standard local drive letter for repository path '$repoRoot' (root='$repoRootPath'). Cannot verify physical disk independence."
+}
+$repoDriveLetter = $repoRootPath.Substring(0, 1).ToUpperInvariant()
+$repoDiskNums    = @(Get-DrivePhysicalDiskNumbers -DriveLetter $repoDriveLetter -Label "repository volume")
+
+# 3. Fail-closed physical storage independence comparison against BOTH repository drive AND every RMS database data/log file
 if ($resolvedExternal.StartsWith('\\')) {
     $uncHost = ($resolvedExternal.TrimStart('\') -split '\\')[0]
     if ([string]::IsNullOrWhiteSpace($uncHost) -or
@@ -445,53 +562,56 @@ if ($resolvedExternal.StartsWith('\\')) {
         $uncHost -ieq $env:COMPUTERNAME) {
         throw "ABORT (FAIL CLOSED): UNC path '$resolvedExternal' points to local host '$uncHost' and does not provide independent backup storage."
     }
-    if (-not $ConfirmUncIsIndependentStorage) {
-        throw "ABORT (FAIL CLOSED): UNC path '$resolvedExternal' is NOT automatic proof of physical independence. Verify that share host '$uncHost' resides on independent backup storage, then set `$ConfirmUncIsIndependentStorage = `$true and re-run Stage D."
+
+    $matchingDbUncFiles = @($dbFileRecords | Where-Object { $_.StorageKind -eq 'UNC' -and $_.UncHost -ieq $uncHost })
+    if ($matchingDbUncFiles.Count -gt 0) {
+        throw "ABORT (FAIL CLOSED): UNC backup host '$uncHost' also hosts active RMS database file(s): $(($matchingDbUncFiles.PhysicalName) -join '; '). The remote backup host must NOT store the database's active data/log files."
     }
-    Write-Host "Storage check PASS: Operator confirmed UNC share '$resolvedExternal' (host '$uncHost') is hosted on independent backup storage." -ForegroundColor Green
+
+    if (-not $ConfirmUncIsIndependentStorage) {
+        throw "ABORT (FAIL CLOSED): UNC path '$resolvedExternal' is NOT automatic proof of physical independence. Verify that remote host '$uncHost' resides on independent backup storage and does NOT store the RMS database's active (or only active) data/log files, then set `$ConfirmUncIsIndependentStorage = `$true and re-run Stage D."
+    }
+    Write-Host "Storage check PASS: Operator confirmed UNC share '$resolvedExternal' (host '$uncHost') is independent backup storage and does NOT store RMS active data/log files." -ForegroundColor Green
 }
 else {
-    $repoRootPath = [System.IO.Path]::GetPathRoot($repoRoot)
-    $extRootPath  = [System.IO.Path]::GetPathRoot($resolvedExternal)
-    if ($repoRootPath -notmatch '^[A-Za-z]:\\?$' -or $extRootPath -notmatch '^[A-Za-z]:\\?$') {
-        throw "ABORT (FAIL CLOSED): Could not resolve standard drive letters for repository ('$repoRootPath') or backup destination ('$extRootPath'). Cannot verify physical disk independence."
-    }
-    $repoDriveLetter = $repoRootPath.Substring(0, 1)
-    $extDriveLetter  = $extRootPath.Substring(0, 1)
-
-    try {
-        $repoPartitions = @(Get-Partition -DriveLetter $repoDriveLetter -ErrorAction Stop)
-    }
-    catch {
-        throw "ABORT (FAIL CLOSED): Failed to query physical disk for repository drive ${repoDriveLetter}: via Get-Partition ($($_.Exception.Message)). Do NOT proceed without verified physical storage independence."
-    }
-    try {
-        $extPartitions = @(Get-Partition -DriveLetter $extDriveLetter -ErrorAction Stop)
-    }
-    catch {
-        throw "ABORT (FAIL CLOSED): Failed to query physical disk for backup drive ${extDriveLetter}: via Get-Partition ($($_.Exception.Message)). Do NOT proceed without verified physical storage independence."
+    $uncDbFiles = @($dbFileRecords | Where-Object { $_.StorageKind -eq 'UNC' })
+    if ($uncDbFiles.Count -gt 0) {
+        throw "ABORT (FAIL CLOSED): One or more RMS database files reside on UNC storage ($(($uncDbFiles.PhysicalName) -join '; ')) while the backup destination '$resolvedExternal' is a local path. Physical independence cannot be established automatically."
     }
 
-    $repoDiskNums = @($repoPartitions | Where-Object { $null -ne $_.DiskNumber } | Select-Object -ExpandProperty DiskNumber -Unique)
-    $extDiskNums  = @($extPartitions  | Where-Object { $null -ne $_.DiskNumber } | Select-Object -ExpandProperty DiskNumber -Unique)
-
-    if ($repoDiskNums.Count -eq 0) {
-        throw "ABORT (FAIL CLOSED): Repository drive ${repoDriveLetter}: could not be mapped to a physical DiskNumber."
+    $extRootPath = [System.IO.Path]::GetPathRoot($resolvedExternal)
+    if ($extRootPath -notmatch '^[A-Za-z]:\\?$') {
+        throw "ABORT (FAIL CLOSED): Could not resolve a standard local drive letter for backup destination '$resolvedExternal' (root='$extRootPath'). Cannot verify physical disk independence."
     }
-    if ($extDiskNums.Count -eq 0) {
-        throw "ABORT (FAIL CLOSED): Backup drive ${extDriveLetter}: could not be mapped to a physical DiskNumber."
-    }
+    $extDriveLetter = $extRootPath.Substring(0, 1).ToUpperInvariant()
+    $extDiskNums    = @(Get-DrivePhysicalDiskNumbers -DriveLetter $extDriveLetter -Label "backup destination")
 
-    $sharedDisks = @($repoDiskNums | Where-Object { $_ -in $extDiskNums })
-    if ($sharedDisks.Count -gt 0) {
-        $msg = "Destination '$resolvedExternal' (Drive ${extDriveLetter}:, Disk(s): $($extDiskNums -join ',')) shares physical disk(s) ($($sharedDisks -join ',')) with the repository/database volume (Drive ${repoDriveLetter}:). A separate folder or partition on the same physical disk is NOT equivalent to independent physical storage."
-        if (-not $AllowSamePhysicalDiskOverride) {
-            throw "ABORT (FAIL CLOSED): $msg Mount an external physical drive or configure independent network backup storage, or document explicit risk acceptance before overriding."
+    $sharedRepoDisks = @($repoDiskNums | Where-Object { $_ -in $extDiskNums })
+    $dbFileConflicts = @()
+    foreach ($rec in $dbFileRecords) {
+        $overlap = @($rec.DiskNumbers | Where-Object { $_ -in $extDiskNums })
+        if ($overlap.Count -gt 0) {
+            $dbFileConflicts += "$($rec.FileType) '$($rec.PhysicalName)' (Drive $($rec.DriveLetter):, Disk(s)=$($overlap -join ','))"
         }
-        Write-Warning "EXPLICIT RISK-ACCEPTANCE OVERRIDE ENABLED: $msg"
+    }
+
+    if ($sharedRepoDisks.Count -gt 0 -or $dbFileConflicts.Count -gt 0) {
+        $conflictReasons = @()
+        if ($sharedRepoDisks.Count -gt 0) {
+            $conflictReasons += "repository volume (Drive ${repoDriveLetter}:, shared Disk(s)=$($sharedRepoDisks -join ','))"
+        }
+        if ($dbFileConflicts.Count -gt 0) {
+            $conflictReasons += "RMS database file(s): $($dbFileConflicts -join '; ')"
+        }
+        $msg = "Backup destination '$resolvedExternal' (Drive ${extDriveLetter}:, Disk(s)=$($extDiskNums -join ',')) shares physical disk(s) with $($conflictReasons -join ' AND '). A separate folder or partition on the same physical disk is NOT equivalent to independent physical storage."
+        if (-not $AllowSamePhysicalDiskOverride) {
+            throw "ABORT (FAIL CLOSED): $msg Mount an external physical drive or configure independent network backup storage, or explicitly set `$AllowSamePhysicalDiskOverride = `$true only with documented risk acceptance."
+        }
+        Write-Warning "EXPLICIT RISK-ACCEPTANCE OVERRIDE ACTIVE (PHYSICAL INDEPENDENCE NOT VERIFIED): $msg This override bypasses the physical backup independence requirement and must NEVER be mistaken for a successful independent-backup verification."
     }
     else {
-        Write-Host "Storage check PASS: Separate physical disk verified (Repo Drive ${repoDriveLetter}: Disk=$($repoDiskNums -join ','), Backup Drive ${extDriveLetter}: Disk=$($extDiskNums -join ','))." -ForegroundColor Green
+        $dbSummary = ($dbFileRecords | ForEach-Object { "$($_.FileType):$($_.DriveLetter):[Disk=$($_.DiskNumbers -join ',')]" }) -join ', '
+        Write-Host "Storage check PASS: Separate physical disk verified (Repo Drive ${repoDriveLetter}: Disk=$($repoDiskNums -join ','); RMS DB Files [$dbSummary]; Backup Drive ${extDriveLetter}: Disk=$($extDiskNums -join ','))." -ForegroundColor Green
     }
 }
 
@@ -521,11 +641,12 @@ if ($hPrimary -ne $hSecondary) {
 ```
 
 - **Expected output:**
-  - Storage independence check passes (`Separate physical disk verified` or operator-confirmed independent UNC storage).
+  - `sys.master_files` query exits `0` and lists every RMS data (`ROWS`) and transaction-log (`LOG`) file with its mapped volume and physical `DiskNumber`.
+  - Storage independence check passes (`Storage check PASS: Separate physical disk verified` against both repository drive and every RMS data/log file volume, or operator-confirmed independent UNC storage that does not store RMS active data/log files). *(If `$AllowSamePhysicalDiskOverride = $true` was explicitly enabled, a risk-acceptance warning is printed instead—this is an override, NOT a verified independent backup.)*
   - `BACKUP DATABASE successfully processed ...` with `sqlcmd` exit code `0`.
   - Both `$primaryBak` and `$secondaryBak` exist with identical non-zero `Length` and identical `SHA256` hashes.
   - `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS` on independent external or network storage.
-- **Abort condition:** Unconfigured placeholder path, unreachable external directory, `$secondaryBak` inside the project directory, `Get-Partition` failure or unmappable physical disk, local-host or unconfirmed UNC share, destination on the same physical disk (without explicit documented override), non-zero `sqlcmd` exit code, missing or zero-byte file, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
+- **Abort condition:** Unconfigured placeholder path, unreachable external directory, `$secondaryBak` inside the project directory, `sys.master_files` query failure or missing data/log files, any unavailable RMS database file path, any local path that cannot be mapped to a physical volume, any `Get-Partition` / `DiskNumber` query failure, local-host UNC share, UNC host matching an active RMS database file host, unconfirmed UNC share, destination sharing a physical disk with the repository drive or **any** RMS database data/log file (without explicit documented risk-acceptance override), non-zero `sqlcmd` exit code, missing or zero-byte file, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
 
 ### Stage E — Verify Both Fresh Backups with `RESTORE VERIFYONLY WITH CHECKSUM`
 
