@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
@@ -65,9 +66,12 @@ public static class RmsMigrationRunner
 
             await using var transaction = await db.Database.BeginTransactionAsync();
             await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL CONSTRAINT [PK___EFMigrationsHistory] PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL);");
+            var efProductVersion = typeof(DbContext).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?
+                .Split('+')[0] ?? "10.0.15";
             await db.Database.ExecuteSqlRawAsync(
                 "INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({0}, {1});",
-                InitialMigrationId, "10.0.2");
+                InitialMigrationId, efProductVersion);
             await transaction.CommitAsync();
             return;
         }

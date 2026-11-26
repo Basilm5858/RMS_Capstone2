@@ -165,6 +165,18 @@ public class RmsMigrationRunnerTests
                 var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
                 var applied = (await verifyDb.Database.GetAppliedMigrationsAsync()).ToList();
                 Assert.Single(applied, RmsMigrationRunner.InitialMigrationId);
+                await verifyDb.Database.OpenConnectionAsync();
+                try
+                {
+                    await using var verCmd = verifyDb.Database.GetDbConnection().CreateCommand();
+                    verCmd.CommandText = "SELECT ProductVersion FROM dbo.__EFMigrationsHistory WHERE MigrationId = @id;";
+                    var p = verCmd.CreateParameter();
+                    p.ParameterName = "@id";
+                    p.Value = RmsMigrationRunner.InitialMigrationId;
+                    verCmd.Parameters.Add(p);
+                    Assert.Equal("10.0.15", Convert.ToString(await verCmd.ExecuteScalarAsync()));
+                }
+                finally { await verifyDb.Database.CloseConnectionAsync(); }
             }
 
             // Second adoption must refuse cleanly.
