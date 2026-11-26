@@ -10,7 +10,9 @@ namespace RMS_BACKEND.Data;
 /// Read-only structural compatibility gate used before an existing RMS database is baselined.
 /// Verifies tables, columns (type/length/precision/scale/nullability/identity), PKs, FKs,
 /// check constraints, required indexes, Employees.Code uniqueness, defaults, sequences,
-/// triggers (table/events/type/definition), and required lookup seed rows without mutating data.
+/// triggers (table/events/type/definition), required lookup seed rows, and rejects unexpected
+/// user-defined database objects (extra tables, views, procedures, functions/synonyms, UDTs,
+/// database-level triggers, extra sequences, and extra table triggers) without mutating data.
 /// </summary>
 public static partial class RmsSchemaVerifier
 {
@@ -244,9 +246,6 @@ public static partial class RmsSchemaVerifier
             foreach (var table in ExpectedTables)
                 if (!actualTables.Contains(table))
                     errors.Add($"Missing table dbo.{table}.");
-            foreach (var extraTable in actualTables.Except(ExpectedTables, StringComparer.OrdinalIgnoreCase))
-                if (!string.Equals(extraTable, "__EFMigrationsHistory", StringComparison.OrdinalIgnoreCase))
-                    errors.Add($"Unexpected table dbo.{extraTable}.");
 
             // 2. Columns (SQL type, max_length, precision, scale, nullability, identity)
             var actualColumns = await LoadColumnsAsync(CreateCmd);
@@ -424,12 +423,104 @@ public static partial class RmsSchemaVerifier
 
             // 11. Required Lookup Seed Data (only queried when table and required columns exist)
             await VerifyLookupDataAsync(CreateCmd, actualTables, actualColumns, errors);
+
+            // 12. Reject unexpected user-defined database objects across all schemas
+            await VerifyUnexpectedObjectsAsync(CreateCmd, errors);
         }
         finally
         {
             if (shouldClose) await db.Database.CloseConnectionAsync();
         }
         return errors;
+    }
+
+    private static async Task VerifyUnexpectedObjectsAsync(Func<string, DbCommand> createCmd, List<string> errors)
+    {
+        var expectedTables = new HashSet<string>(ExpectedTables, StringComparer.OrdinalIgnoreCase);
+        var expectedSequences = new HashSet<string>(ExpectedSequences.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
+        var expectedTriggers = new HashSet<string>(ExpectedTriggers.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+
+        // Additional user tables in dbo or any non-dbo schema (except EF's dbo.__EFMigrationsHistory)
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name FROM sys.tables WHERE is_ms_shipped = 0 ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                var schema = reader.GetString(0);
+                var name = reader.GetString(1);
+                var isExpectedDbo = string.Equals(schema, "dbo", StringComparison.OrdinalIgnoreCase)
+                    && (expectedTables.Contains(name) || string.Equals(name, "__EFMigrationsHistory", StringComparison.OrdinalIgnoreCase));
+                if (!isExpectedDbo)
+                    errors.Add($"Unexpected table {schema}.{name}.");
+            }
+        }
+
+        // Unexpected views
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name FROM sys.views WHERE is_ms_shipped = 0 ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                errors.Add($"Unexpected view {reader.GetString(0)}.{reader.GetString(1)}.");
+        }
+
+        // Unexpected stored procedures
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name FROM sys.procedures WHERE is_ms_shipped = 0 ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                errors.Add($"Unexpected stored procedure {reader.GetString(0)}.{reader.GetString(1)}.");
+        }
+
+        // Unexpected user functions and synonyms
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name, type_desc FROM sys.objects WHERE is_ms_shipped = 0 AND type IN ('FN', 'IF', 'TF', 'SN') ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                errors.Add($"Unexpected database object ({reader.GetString(2)}) {reader.GetString(0)}.{reader.GetString(1)}.");
+        }
+
+        // Unexpected user-defined types (alias and table types)
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name FROM sys.types WHERE is_user_defined = 1 ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                errors.Add($"Unexpected user-defined type {reader.GetString(0)}.{reader.GetString(1)}.");
+        }
+
+        // Unexpected database-level DDL triggers
+        await using (var cmd = createCmd("SELECT name FROM sys.triggers WHERE parent_class = 0 AND is_ms_shipped = 0 ORDER BY name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+                errors.Add($"Unexpected database-level trigger {reader.GetString(0)}.");
+        }
+
+        // Unexpected sequences
+        await using (var cmd = createCmd("SELECT SCHEMA_NAME(schema_id), name FROM sys.sequences WHERE is_ms_shipped = 0 ORDER BY SCHEMA_NAME(schema_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                var schema = reader.GetString(0);
+                var name = reader.GetString(1);
+                if (!string.Equals(schema, "dbo", StringComparison.OrdinalIgnoreCase) || !expectedSequences.Contains(name))
+                    errors.Add($"Unexpected sequence {schema}.{name}.");
+            }
+        }
+
+        // Unexpected table-level triggers
+        await using (var cmd = createCmd("SELECT OBJECT_SCHEMA_NAME(parent_id), OBJECT_NAME(parent_id), name FROM sys.triggers WHERE parent_class = 1 AND is_ms_shipped = 0 ORDER BY OBJECT_SCHEMA_NAME(parent_id), OBJECT_NAME(parent_id), name;"))
+        await using (var reader = await cmd.ExecuteReaderAsync())
+        {
+            while (await reader.ReadAsync())
+            {
+                var schema = reader.GetString(0);
+                var table = reader.GetString(1);
+                var name = reader.GetString(2);
+                if (!string.Equals(schema, "dbo", StringComparison.OrdinalIgnoreCase) || !expectedTriggers.Contains(name))
+                    errors.Add($"Unexpected table trigger {schema}.{name} on {schema}.{table}.");
+            }
+        }
     }
 
     private static async Task VerifyLookupDataAsync(

@@ -234,6 +234,56 @@ public class RmsMigrationRunnerTests
     }
 
     [Trait("Category", "MigrationRunner")]
+    [Theory]
+    [InlineData("CREATE VIEW dbo.v_UnexpectedAdoptionView AS SELECT Id FROM dbo.Employees;", "Unexpected view dbo.v_UnexpectedAdoptionView")]
+    [InlineData("CREATE PROCEDURE dbo.usp_UnexpectedAdoptionProc AS BEGIN SET NOCOUNT ON; SELECT 1; END;", "Unexpected stored procedure dbo.usp_UnexpectedAdoptionProc")]
+    [InlineData("CREATE TYPE dbo.UnexpectedAdoptionType FROM nvarchar(50) NOT NULL;", "Unexpected user-defined type dbo.UnexpectedAdoptionType")]
+    [InlineData("CREATE TRIGGER trg_UnexpectedAdoptionDbTrigger ON DATABASE FOR CREATE_TABLE AS BEGIN SET NOCOUNT ON; END;", "Unexpected database-level trigger trg_UnexpectedAdoptionDbTrigger")]
+    [InlineData("CREATE TABLE dbo.UnexpectedAdoptionTable (Id int NOT NULL PRIMARY KEY);", "Unexpected table dbo.UnexpectedAdoptionTable")]
+    public async Task CaseC_Adoption_refuses_valid_schema_with_unexpected_database_objects(string ddl, string expectedDiagnostic)
+    {
+        var dbName = NewDisposableDbName("UnexpObj");
+        await CreateEmptyDatabaseAsync(dbName);
+        var cs = IsolatedRmsDatabaseFixture.BuildLocalDbConnectionString(dbName);
+        await using var services = BuildServices(cs);
+        try
+        {
+            // Create a valid RMS schema, drop __EFMigrationsHistory to mimic legacy RMS, then add one unexpected object.
+            await RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: false, allowDisposableDatabase: true);
+            await using (var conn = new SqlConnection(cs))
+            {
+                await conn.OpenAsync();
+                await using (var dropHist = conn.CreateCommand())
+                {
+                    dropHist.CommandText = "DROP TABLE dbo.__EFMigrationsHistory;";
+                    await dropHist.ExecuteNonQueryAsync();
+                }
+                await using (var addObj = conn.CreateCommand())
+                {
+                    addObj.CommandText = ddl;
+                    await addObj.ExecuteNonQueryAsync();
+                }
+            }
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RmsMigrationRunner.RunAsync(services, adoptExistingBaseline: true, allowDisposableDatabase: true));
+            Assert.Contains("Baseline adoption refused", ex.Message, StringComparison.Ordinal);
+            Assert.Contains(expectedDiagnostic, ex.Message, StringComparison.Ordinal);
+
+            // Confirm __EFMigrationsHistory was NOT created.
+            await using var checkConn = new SqlConnection(cs);
+            await checkConn.OpenAsync();
+            await using var checkCmd = checkConn.CreateCommand();
+            checkCmd.CommandText = "SELECT OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U');";
+            Assert.Equal(DBNull.Value, await checkCmd.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
+        }
+    }
+
+    [Trait("Category", "MigrationRunner")]
     [Fact]
     public async Task Initial_baseline_Down_throws_NotSupportedException_and_preserves_all_tables()
     {

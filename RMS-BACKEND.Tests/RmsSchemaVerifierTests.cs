@@ -243,4 +243,54 @@ public sealed class RmsSchemaVerifierTests(VerifierDatabaseFixture fixture) : IC
             "DELETE FROM dbo.TransactionTypes WHERE Id = 5;");
         Assert.Contains(errors, e => e.Contains("Missing lookup row dbo.TransactionTypes(Id=5", StringComparison.Ordinal));
     }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_unexpected_view()
+    {
+        var errors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE VIEW dbo.v_UnexpectedReport AS SELECT Id FROM dbo.Employees;");
+        Assert.Contains(errors, e => e.Contains("Unexpected view dbo.v_UnexpectedReport", StringComparison.Ordinal));
+    }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_unexpected_stored_procedure()
+    {
+        var errors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE PROCEDURE dbo.usp_UnexpectedProc AS BEGIN SET NOCOUNT ON; SELECT 1; END;");
+        Assert.Contains(errors, e => e.Contains("Unexpected stored procedure dbo.usp_UnexpectedProc", StringComparison.Ordinal));
+    }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_unexpected_user_defined_type()
+    {
+        var errors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE TYPE dbo.UnexpectedCodeType FROM nvarchar(50) NOT NULL;");
+        Assert.Contains(errors, e => e.Contains("Unexpected user-defined type dbo.UnexpectedCodeType", StringComparison.Ordinal));
+    }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_unexpected_database_level_trigger()
+    {
+        var errors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE TRIGGER trg_UnexpectedDbAudit ON DATABASE FOR CREATE_TABLE AS BEGIN SET NOCOUNT ON; END;");
+        Assert.Contains(errors, e => e.Contains("Unexpected database-level trigger trg_UnexpectedDbAudit", StringComparison.Ordinal));
+    }
+
+    [Trait("Category", "SchemaVerifier")]
+    [Fact]
+    public async Task Rejects_additional_user_table()
+    {
+        var dboErrors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE TABLE dbo.UnexpectedExtraTable (Id int NOT NULL PRIMARY KEY);");
+        Assert.Contains(dboErrors, e => e.Contains("Unexpected table dbo.UnexpectedExtraTable", StringComparison.Ordinal));
+
+        var otherSchemaErrors = await VerifyAfterRolledBackMutationAsync(
+            "CREATE SCHEMA audit;",
+            "CREATE TABLE audit.ExternalAuditLog (Id int NOT NULL PRIMARY KEY);");
+        Assert.Contains(otherSchemaErrors, e => e.Contains("Unexpected table audit.ExternalAuditLog", StringComparison.Ordinal));
+    }
 }

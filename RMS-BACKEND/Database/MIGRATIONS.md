@@ -12,6 +12,20 @@ The 2026-11-25 pre-adoption `COPY_ONLY, CHECKSUM` backup is `outputs/RMS_pre_ef_
 4. Only after a clean verifier does it create `__EFMigrationsHistory` and insert the initial migration row in one transaction. It does not execute the initial migration `Up`.
 5. Later normal `--apply-migrations` calls require that exact baseline row, then apply only future migrations.
 
+### Unknown-object policy during baseline adoption
+
+The verifier fails closed on any unmanaged user-defined database object rather than silently accepting it:
+
+| Object type | Policy | Rationale |
+| --- | --- | --- |
+| Additional user table (any schema, except `dbo.__EFMigrationsHistory`) | **Rejected** | Indicates an untracked module, wrong target database, or unmanaged schema coupling outside the 9-table RMS baseline. |
+| User view (`sys.views`, `is_ms_shipped = 0`) | **Rejected** | Views (especially `WITH SCHEMABINDING`) can block future EF table/column migrations or break silently on schema changes. Legacy RMS contains 0 views. |
+| Stored procedure (`sys.procedures`, `is_ms_shipped = 0`) and user functions/synonyms | **Rejected** | External programmability can bypass API business rules or depend on legacy column layouts. Legacy RMS contains 0 procedures, functions, or synonyms. |
+| User-defined type (`sys.types`, `is_user_defined = 1`) | **Rejected** | Custom alias or table types indicate unmanaged SQL coupling outside the EF Core model. Legacy RMS contains 0 user-defined types. |
+| Database-level trigger (`sys.triggers`, `parent_class = 0`, `is_ms_shipped = 0`) | **Rejected** | DDL triggers intercept `CREATE`/`ALTER`/`DROP` operations and can block or mutate future EF Core migrations. Legacy RMS contains 0 database-level triggers. |
+| Extra sequences or table triggers | **Rejected** | Only the 2 RMS ID sequences and 5 verified RMS integrity triggers in `dbo` are part of the baseline. |
+| `dbo.__EFMigrationsHistory` | **Explicitly ignored by verifier** | System-managed EF Core history table (checked separately by `RmsMigrationRunner` to enforce one-time adoption). |
+
 Use these commands only after the review gate is accepted:
 
 ```powershell
