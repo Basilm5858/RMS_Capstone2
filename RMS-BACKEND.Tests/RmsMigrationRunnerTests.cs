@@ -1,5 +1,7 @@
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
@@ -217,5 +219,22 @@ public class RmsMigrationRunnerTests
         {
             await IsolatedRmsDatabaseFixture.DropOwnedDatabaseAsync(dbName);
         }
+    }
+
+    [Trait("Category", "MigrationRunner")]
+    [Fact]
+    public async Task Initial_baseline_Down_throws_NotSupportedException_and_preserves_all_tables()
+    {
+        await using var disposable = await IsolatedRmsDatabaseFixture.CreateFreshEmptyMigratedDatabaseAsync("DownGuard");
+        await using var db = disposable.CreateDbContext();
+        Assert.StartsWith("RMS_EF_Test_", db.Database.GetDbConnection().Database, StringComparison.Ordinal);
+
+        var migrator = db.GetService<IMigrator>();
+        var ex = await Assert.ThrowsAsync<NotSupportedException>(() => migrator.MigrateAsync("0"));
+        Assert.Contains("non-reversible", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Confirm zero destructive DDL ran: all 9 tables, constraints, triggers, and history remain intact.
+        Assert.Contains(RmsMigrationRunner.InitialMigrationId, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Empty(await RmsSchemaVerifier.VerifyAsync(db));
     }
 }

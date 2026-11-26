@@ -364,34 +364,9 @@ namespace RMS_BACKEND.Data.Migrations
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            // Deliberately destructive; see Database/MIGRATIONS.md. Production rollback is a restore
-            // or a forward corrective migration, not execution of this method against a populated DB.
-            migrationBuilder.DropSequence(name: "RMS_EmployeeIdSequence");
-            migrationBuilder.DropSequence(name: "RMS_TransactionIdSequence");
-            migrationBuilder.DropTable(name: "LoginAttempts");
-            migrationBuilder.DropTable(
-                name: "AuthSessions");
-
-            migrationBuilder.DropTable(
-                name: "MedicalDocuments");
-
-            migrationBuilder.DropTable(
-                name: "RequestDecisionAudit");
-
-            migrationBuilder.DropTable(
-                name: "Transactions");
-
-            migrationBuilder.DropTable(
-                name: "Employees");
-
-            migrationBuilder.DropTable(
-                name: "TransactionTypes");
-
-            migrationBuilder.DropTable(
-                name: "EmployeeLevels");
-
-            migrationBuilder.DropTable(
-                name: "Statuses");
+            throw new NotSupportedException(
+                "20261125205907_InitialRmsSchema represents an existing RMS schema baseline and is intentionally non-reversible. " +
+                "'dotnet ef database update 0' is prohibited. Use a verified backup and restore procedure or a forward corrective migration instead.");
         }
     }
 }

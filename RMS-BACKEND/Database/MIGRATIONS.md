@@ -28,7 +28,11 @@ The `--allow-disposable-database` switch exists solely for isolated validation d
 
 ## Rollback policy
 
-`Down` for the initial migration drops tables, sequences, triggers, and business data. It is only suitable for a disposable, newly created database. Do **not** call `database update 0` against a database containing RMS records. Prefer a new forward corrective migration. If recovery requires a rollback after a destructive or data-changing release, restore a verified backup to an isolated database first, review the data gap, then obtain explicit approval before replacing any live database.
+- `20261125205907_InitialRmsSchema` represents an existing RMS schema baseline.
+- It is **intentionally non-reversible**: `Down()` fails immediately with `NotSupportedException` before generating any destructive SQL operations.
+- **`dotnet ef database update 0` is prohibited** against any RMS database.
+- **Recovery must use a verified backup and restore procedure:** restore a verified `COPY_ONLY, CHECKSUM` backup to an isolated database first, review the data gap, and obtain explicit approval before replacing any live database.
+- **Forward corrective migrations** are the supported schema-change strategy for all subsequent schema updates.
 
 Before a schema/data migration, take a `COPY_ONLY` backup with `CHECKSUM`, note employee/transaction counts and key relationships, and verify the backup. The pre-repair backup is stored outside OneDrive at `C:/Users/workstation/AppData/Local/RMS-Repair-Backups/RMS_20261004_pre_repair.bak`; `RESTORE VERIFYONLY WITH CHECKSUM` succeeded. That check validates backup readability, **not** a complete restore. A restore drill needs an isolated authorized database, which is outside the current `RMS`-only test authorization.
 
