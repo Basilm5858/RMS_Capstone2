@@ -105,6 +105,23 @@ namespace RMS_BACKEND.Controllers
             });
         }
 
+        public static string? TryApplyPasswordChange(Models.Employee employee, string? currentPassword, string? newPassword)
+        {
+            if (string.IsNullOrWhiteSpace(currentPassword) ||
+                string.IsNullOrWhiteSpace(newPassword) ||
+                newPassword.Length < 9 || newPassword.Length > 128)
+                return "New password must be 9–128 characters";
+
+            if (!PasswordProtector.Verify(employee, currentPassword))
+                return "Current password is incorrect";
+
+            if (string.Equals(currentPassword, newPassword, StringComparison.Ordinal))
+                return "New password must be different";
+
+            employee.Password = PasswordProtector.Hash(employee, newPassword);
+            return null;
+        }
+
         [HttpPost("change-password")]
         public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequestDto request)
         {
@@ -115,12 +132,10 @@ namespace RMS_BACKEND.Controllers
 
             var employee = await _db.Employees.FirstOrDefaultAsync(e => e.Id == User.EmployeeId() && !e.IsDeleted);
             if (employee is null) return Unauthorized();
-            if (!string.Equals(employee.Password, request.CurrentPassword, StringComparison.Ordinal))
-                return BadRequest(new { message = "Current password is incorrect" });
-            if (request.CurrentPassword == request.NewPassword)
-                return BadRequest(new { message = "New password must be different" });
+            var changeError = TryApplyPasswordChange(employee, request.CurrentPassword, request.NewPassword);
+            if (changeError is not null)
+                return BadRequest(new { message = changeError });
 
-            employee.Password = request.NewPassword;
             var now = DateTime.UtcNow;
             await using var transaction = await _db.Database.BeginTransactionAsync();
             await _db.AuthSessions.Where(s => s.EmployeeId == employee.Id && s.RevokedUtc == null)

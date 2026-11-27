@@ -41,13 +41,13 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
 
     [Trait("Category", "Authentication")]
     [Fact]
-    public async Task New_employee_and_password_change_store_plaintext_and_revoke_the_old_session()
+    public async Task New_employee_and_password_change_store_hashes_and_revoke_the_old_session()
     {
         using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var code = "RMS_PLAIN_" + Guid.NewGuid().ToString("N")[..12];
+        var code = "RMS_HASH_" + Guid.NewGuid().ToString("N")[..12];
         var initialPassword = "initial9x";
         var changedPassword = "changed9x";
         var hrToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId);
@@ -62,7 +62,9 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
             });
             Assert.Equal(HttpStatusCode.OK, created.StatusCode);
             var employee = await db.Employees.AsNoTracking().SingleAsync(e => e.Code == code);
-            Assert.Equal(initialPassword, employee.Password);
+            Assert.NotEqual(initialPassword, employee.Password);
+            Assert.StartsWith(PasswordProtector.IdentityV3HashPrefix, employee.Password, StringComparison.Ordinal);
+            Assert.True(PasswordProtector.Verify(employee, initialPassword));
 
             client.DefaultRequestHeaders.Authorization = null;
             using var signedIn = await client.PostAsJsonAsync("/api/auth/login",
@@ -74,8 +76,12 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
             using var changed = await client.PostAsJsonAsync("/api/auth/change-password",
                 new { currentPassword = initialPassword, newPassword = changedPassword });
             Assert.Equal(HttpStatusCode.NoContent, changed.StatusCode);
-            Assert.Equal(changedPassword, await db.Employees.AsNoTracking().Where(e => e.Code == code)
-                .Select(e => e.Password).SingleAsync());
+            var updatedEmployee = await db.Employees.AsNoTracking().SingleAsync(e => e.Code == code);
+            Assert.NotEqual(changedPassword, updatedEmployee.Password);
+            Assert.NotEqual(employee.Password, updatedEmployee.Password);
+            Assert.StartsWith(PasswordProtector.IdentityV3HashPrefix, updatedEmployee.Password, StringComparison.Ordinal);
+            Assert.True(PasswordProtector.Verify(updatedEmployee, changedPassword));
+            Assert.False(PasswordProtector.Verify(updatedEmployee, initialPassword));
             Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/auth/me")).StatusCode);
 
             client.DefaultRequestHeaders.Authorization = null;

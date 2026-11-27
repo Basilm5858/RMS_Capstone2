@@ -100,6 +100,15 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
+        public static string? TrySetInitialPassword(Employee employee, string? rawPassword)
+        {
+            if (string.IsNullOrWhiteSpace(rawPassword) || rawPassword.Length is < 9 or > 128)
+                return "Password must contain 9–128 characters";
+
+            employee.Password = PasswordProtector.Hash(employee, rawPassword);
+            return null;
+        }
+
         /// <summary>
         /// Create new employee (HR only)
         /// </summary>
@@ -135,9 +144,9 @@ namespace RMS_BACKEND.Controllers
                     DepartmentID = request.DepartmentID
                 };
 
-                if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length is < 9 or > 128)
-                    return BadRequest(new { message = "Password must contain 9–128 characters" });
-                employee.Password = request.Password;
+                var passwordError = TrySetInitialPassword(employee, request.Password);
+                if (passwordError is not null)
+                    return BadRequest(new { message = passwordError });
 
                 await using var dbTransaction = await _db.Database.BeginTransactionAsync();
                 var created = await _employeeRepo.CreateAsync(employee);
