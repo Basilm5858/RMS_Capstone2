@@ -2575,28 +2575,72 @@ Write-Host "Stage J PASS: Full structural verification (RmsSchemaVerifier.Verify
   - `$postLog` passes atomic staging, non-zero check, exact strict UTF-8 readback, atomic rename, and post-rename readback, and green `Stage J PASS` prints only after both layers and evidence persistence succeed.
 - **Abort condition:** Wrong repository root or invalid connection target, missing Stage C helper functions or `$preState`, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, non-zero `sqlcmd` exit code, unsupported SQL column type, malformed output, any metric/history/table/fingerprint/sequence/identity discrepancy, or any evidence-file write/readback failure. **Post-adoption log is not finalized; do not reopen writes; execute Section 2 Recovery Plan.**
 
-### Stage K — Run Application Smoke Tests (Post-Startup External Isolation Proof & Read/Write Separation)
+### Stage K — Run Application Smoke Tests (Pre-Startup Target Guard, Post-Startup External Isolation Proof & Read/Write Separation)
 
-Keep external user traffic **externally blocked** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), `RMS-BACKEND` has **no built-in maintenance-mode middleware**; Stage K therefore enforces a pre-startup gate, starts the backend **under active external isolation**, proves isolation again **while the listener is actually running** before any smoke tests, and separates strictly read-only checks from write-producing authentication endpoints.
+Keep external user traffic **externally blocked** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), `RMS-BACKEND` has **no built-in maintenance-mode middleware**; Stage K therefore enforces (1) Stage A external-isolation confirmation, (2) explicit launch-profile & effective Development connection-target validation before host startup, (3) deterministic backend startup with that exact launch profile under active external isolation, (4) fresh independent external isolation probes **while the listener is actually running** before any smoke tests, and (5) strict separation between read-only checks and write-producing authentication endpoints.
 
-#### Mandatory Pre-Startup Gate & Post-Startup Live External Isolation Probe (Fail-Closed)
+#### Mandatory Pre-Startup Gates & Post-Startup Live External Isolation Probe (Fail-Closed)
 
-1. **Before starting `RMS-BACKEND`:**
+*(Verified from `RMS-BACKEND/Properties/launchSettings.json`: the repository defines two `commandName = "Project"` profiles — `http` (`applicationUrl: "http://localhost:5190"`, `ASPNETCORE_ENVIRONMENT: "Development"`, matching `README.md` and `FrontEnd/.env.development`) and `https` (`applicationUrl: "https://localhost:7167;http://localhost:5190"`, `ASPNETCORE_ENVIRONMENT: "Development"`). Stage K explicitly selects and validates profile `http` so startup never relies implicitly on profile ordering. If an operator intentionally uses `https` instead, they MUST update both `-LaunchProfileName` in the guard and `--launch-profile` in `dotnet run` identically and probe both `7167` and `5190`.)*
+
+1. **Gate 1 — Confirm Stage A external isolation before proceeding:**
    - Confirm Stage A's external ingress isolation gate (`$ingressIsolationRecord`) passed and that the recorded external controls blocking **both** public gateway ingress and direct backend listener ports (`5190`/`7167` and any configured custom ports) are **still active**.
    - **Fail-closed:** If Stage A ingress identity, control configuration, or external verification is missing or unconfirmed, **ABORT and prohibit starting `RMS-BACKEND`.**
-2. **Start `RMS-BACKEND` under active external isolation:**
-   - Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping public ingress and direct backend exposure blocked, and confirm clean startup with zero EF Core or SQL Server exceptions.
-3. **IMMEDIATELY after `RMS-BACKEND` is actively listening — BEFORE running Phase K.1 or Phase K.2 smoke tests:**
+2. **Gate 2 — Validate exact Stage K launch profile & effective Development connection target BEFORE starting `RMS-BACKEND`:**
+   - Run the fail-closed target guard below in the same PowerShell session. It confirms `Assert-RmsMigrationWorkingDirAndTarget` is loaded, verifies that profile `'http'` exists in `RMS-BACKEND/Properties/launchSettings.json` with `commandName = "Project"` and a non-empty `applicationUrl` (`http://localhost:5190`), and validates the effective Development configuration—including the `'http'` launch-profile environment variables—resolves to `(localdb)\MSSQLLocalDB`, `Database=RMS`, Windows Integrated Security, with no `UserID`, `Password`, `AttachDBFilename`, or test/alternate database target.
+   - **Fail-closed:** If profile selection or effective configuration cannot be established, **ABORT before backend startup.**
+
+```powershell
+if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Load Stage F helper definitions before starting RMS-BACKEND in Stage K."
+}
+
+$stageKLaunchProfile = 'http'
+$launchSettingsPath  = Join-Path (Get-Location).Path 'RMS-BACKEND\Properties\launchSettings.json'
+if (-not (Test-Path -LiteralPath $launchSettingsPath -PathType Leaf)) {
+    throw "ABORT (FAIL CLOSED): Cannot locate '$launchSettingsPath' to validate Stage K launch profile '$stageKLaunchProfile'. Do NOT start RMS-BACKEND."
+}
+try {
+    $launchCfg = ([System.IO.File]::ReadAllText($launchSettingsPath, (New-Object System.Text.UTF8Encoding($false, $true)))) | ConvertFrom-Json -ErrorAction Stop
+}
+catch {
+    throw "ABORT (FAIL CLOSED): Failed reading or parsing '$launchSettingsPath' (malformed JSON or unreadable file; raw contents redacted). Do NOT start RMS-BACKEND."
+}
+$profileProp = if ($null -ne $launchCfg.profiles) {
+    $launchCfg.profiles.PSObject.Properties | Where-Object { $_.Name -ceq $stageKLaunchProfile } | Select-Object -First 1
+} else { $null }
+if ($null -eq $profileProp -or $null -eq $profileProp.Value -or
+    [string]$profileProp.Value.commandName -ine 'Project' -or
+    [string]::IsNullOrWhiteSpace([string]$profileProp.Value.applicationUrl)) {
+    throw "ABORT (FAIL CLOSED): Stage K launch profile '$stageKLaunchProfile' is missing, not commandName='Project', or has no applicationUrl in '$launchSettingsPath'. Do NOT start RMS-BACKEND."
+}
+
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage K' -UseLaunchProfile -LaunchProfileName 'http'
+Write-Host "Stage K Gate 2 PASS: Launch profile '$stageKLaunchProfile' (applicationUrl='$($profileProp.Value.applicationUrl)') and effective Development RMS target verified. Start RMS-BACKEND only with --launch-profile $stageKLaunchProfile." -ForegroundColor Green
+```
+
+3. **Start `RMS-BACKEND` under active external isolation using the exact validated launch profile (`http`):**
+   - Run the backend only after Gates 1 and 2 pass, using the exact same launch profile (`--launch-profile http`, preserving `applicationUrl = http://localhost:5190`), while keeping public ingress and direct backend exposure blocked, and confirm clean startup with zero EF Core or SQL Server exceptions:
+
+```powershell
+dotnet run --project RMS-BACKEND --launch-profile http
+$stageKAppExit = $LASTEXITCODE
+if ($stageKAppExit -ne 0) {
+    throw "ABORT: Stage K RMS-BACKEND host exited non-zero (exit code $stageKAppExit). Keep external ingress isolation ENABLED and investigate."
+}
+```
+
+4. **IMMEDIATELY after `RMS-BACKEND` is actively listening — BEFORE running Phase K.1 or Phase K.2 smoke tests:**
    - Perform a **fresh, operator-observed independent external probe** from a separate external client / network path (NOT solely `localhost`) against **BOTH**:
      1. The **public gateway / reverse proxy** target.
-     2. The **active direct backend listener** (including `5190`, `7167`, and any configured custom ports).
+     2. The **active direct backend listener** matching the validated profile's `applicationUrl` (`5190` HTTP for `http`, plus `7167` HTTPS if `https` was selected, and any configured custom ports).
    - Confirm that **normal external users remain blocked on both paths** while **only the authorized operator testing path** is permitted.
    - Record the **Stage K post-startup probe observation, exact UTC timestamp, outcome, and operator identity** in `$ingressIsolationRecord` / the change record **separately** from Stage A's pre-adoption observation (do not overwrite Stage A evidence; remember that a PowerShell variable does not independently prove network behavior).
    - **IMMEDIATE FAIL-CLOSED ABORT:** If **either** the public gateway or the active direct backend listener permits normal user access, **immediately abort smoke testing, stop `RMS-BACKEND` safely, keep external maintenance isolation enabled, and investigate.** Do **not** proceed to Phase K.1, Phase K.2, or Stage L.
 
 #### Phase K.1 — Strictly Read-Only Smoke Tests (Zero Database Writes)
 
-*(Proceed ONLY after the Stage K post-startup independent external isolation probe above passes on BOTH public gateway and active direct backend listener.)*
+*(Proceed ONLY after Stage A isolation, Stage K Gate 2 target/profile validation, backend startup with `--launch-profile http`, and the Stage K post-startup independent external isolation probe above have ALL passed on BOTH public gateway and active direct backend listener.)*
 
 1. **Unauthenticated read-only endpoint check (Development):** Request `GET /swagger/v1/swagger.json` from the authorized operator testing path and confirm HTTP `200` (verifies HTTP pipeline without executing any database writes; `Program.cs` has no write-producing request-audit middleware).
 2. **Authenticated read-only endpoint checks (ONLY if a pre-existing approved test Bearer session token already exists):**
