@@ -47,16 +47,36 @@ Abort the live adoption immediately and keep maintenance mode active (do **not**
 
 ### Stage A — Enable External Maintenance Isolation & Stop All Application Write Processes
 
-> **CRITICAL OPERATIONAL PREREQUISITE (NO BUILT-IN MAINTENANCE MIDDLEWARE):** `RMS-BACKEND/Program.cs` has **no built-in maintenance-mode middleware or write-block switch**. External traffic isolation MUST be enforced outside the application throughout **Stages A–K** (including Stage K when `RMS-BACKEND` is started for smoke testing).
+> **CRITICAL OPERATIONAL PREREQUISITE (NO BUILT-IN MAINTENANCE MIDDLEWARE):** `RMS-BACKEND/Program.cs` has **no built-in maintenance-mode middleware or write-block switch**. External traffic isolation MUST be enforced outside the application throughout **Stages A–K** (including Stage K when `RMS-BACKEND` is started for smoke testing). A PowerShell variable or written checklist does **not** independently prove network behavior: the actual external probe is an **operator-observed control** that must be executed from an independent external client, documented, and archived.
 
-1. **Configure and independently verify external traffic isolation BEFORE stopping processes or starting adoption:**
-   - **Identify actual ingress architecture (operator-specific prerequisite):** Document the exact ingress path serving `RMS` in the target environment (reverse proxy, API gateway, load balancer, host firewall, network firewall, or equivalent—do not assume or invent controls not present in your deployment).
-   - **Record the exact isolation control:** Capture the specific control/rule used to block normal user traffic.
-   - **Block BOTH paths:** Block public gateway/proxy ingress **and** block direct network access to the `RMS-BACKEND` listener ports (`5190` HTTP, `7167` HTTPS, or any operator-configured custom port).
+1. **Configure and verify external traffic isolation (Stage A — Pre-Adoption Gate, BEFORE stopping processes or starting adoption):**
+   - **Identify actual ingress architecture (operator-specific prerequisite):** Document the real public ingress path and direct backend network exposure in the target environment (e.g., reverse proxy, API gateway, load balancer, host firewall, network firewall, or equivalent). Do **not** assume or invent infrastructure, host addresses, or firewall rules not present in your deployment.
+   - **Record exact isolation control & rule identity:** Capture the exact external isolation control, policy, or rule ID applied.
+   - **Configure isolation on BOTH paths:**
+     1. **Public gateway / reverse proxy:** Block normal external user traffic.
+     2. **Direct backend listener:** Configure the isolation policy/rule blocking direct external network access to the `RMS-BACKEND` listener ports (`5190` HTTP, `7167` HTTPS, and any operator-configured custom ports).
    - **Allow only the authorized operator source:** Permit only the explicitly authorized operator workstation/local test path required for Stage K.1 read-only verification. Keep Phase K.2 (`POST /api/auth/login`, `POST /api/auth/logout`) separately authorized because it writes to SQL Server.
-   - **Verify isolation independently (NOT solely from `localhost`):** Confirm from an **independent external client / separate network path** that both the public gateway and direct backend listener reject normal user traffic, and record timestamped evidence in `$ingressIsolationRecord` (control identity, target host/listener, allowed operator source, independent client verification path, UTC timestamp, and observed blocked result).
-   - **Fail-closed abort gate:** If the actual ingress control cannot be identified, configured, and independently verified, **ABORT immediately and prohibit starting `RMS-BACKEND` or proceeding past Stage A.**
-   - Maintain this external isolation uninterrupted throughout **Stages A–K**; remove it **only in Stage L** after all verification and sign-off gates pass.
+   - **Verify Stage A isolation honestly (do NOT misinterpret a stopped backend as firewall proof):**
+     - Verify **public gateway / reverse proxy** isolation from an **independent external client / separate network path** (NOT solely `localhost`) and record the observed result and UTC timestamp.
+     - Verify that the **direct backend listener isolation policy/rule** is configured and active in the external control plane.
+     - **CRITICAL:** Do **not** claim that a failed connection or connection-refused error against a stopped `RMS-BACKEND` process proves firewall or network isolation. Definitive proof that the direct backend listener remains externally blocked while listening is mandatory in **Stage K immediately after backend startup and before any smoke testing**.
+   - **Record structured external-isolation evidence (`$ingressIsolationRecord` / change-record checklist):** Complete the Stage A fields below before leaving Stage A (Stage K and Stage L append to this same record; do not overwrite Stage A fields):
+
+   | External Isolation Evidence Field | Required Operator Record |
+   | --- | --- |
+   | **Ingress architecture** | Actual environment topology (gateway/proxy/LB/firewall — do not invent) |
+   | **Exact control or rule identity** | Control plane, policy/rule name or ID blocking public + direct paths |
+   | **Public gateway target** | Public hostname / URL / VIP tested |
+   | **Direct backend host/listener & custom ports** | Host/interface + ports (`5190`, `7167`, and any configured custom ports) |
+   | **Authorized operator source** | Explicit operator workstation / local test path permitted for Stage K |
+   | **Independent external test client / network path** | Separate external host/network used to probe isolation (not `localhost`) |
+   | **Stage A observation & UTC timestamp** | Public gateway external probe result + direct-listener policy verification + UTC timestamp (explicitly noting backend stopped — not firewall proof for direct port) |
+   | **Stage K post-startup observation & UTC timestamp** | Populated in Stage K *after* `RMS-BACKEND` starts and *before* smoke tests: fresh independent external probe of BOTH public gateway and active direct backend listener + UTC timestamp |
+   | **Test outcome & operator identity** | `PASS` / `FAIL`, operator name & role |
+   | **Stage L reopen authorization** | Approver name/role, explicit authorization (`Yes`/`No`), and exact UTC timestamp traffic was reopened |
+
+   - **Fail-closed abort gate:** If the actual ingress identity, external isolation control configuration, or independent external verification is missing, **ABORT immediately and prohibit starting `RMS-BACKEND` or proceeding past Stage A.**
+   - Maintain this external isolation uninterrupted throughout **Stages A–K**; remove it **only in Stage L** after Stage A evidence, Stage K post-startup evidence, all verification gates, and explicit approver authorization are recorded.
 2. Stop all running `RMS-BACKEND` API host instances, known RMS background workers/schedulers, and any RMS frontend development proxy (`vite` / dev server) sending writes to `RMS`.
 3. Inspect running processes using **exact executable and command-line patterns** (`Win32_Process`), distinguishing:
    - **Blockers:** `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, and `Known RMS Frontend Dev Proxy`.
@@ -1716,48 +1736,279 @@ Re-confirm zero active SQL sessions on `RMS` (Stage B query with `$LASTEXITCODE`
 
 ### Stage F — Run Hardened Baseline Adoption
 
-*(Proceed ONLY after Stages A, B, C, D, and E have all passed without error. Validates repository root, `RMS-BACKEND\RMS-BACKEND.csproj`, and effective connection target `(localdb)\MSSQLLocalDB` / `Database=RMS` / Windows Integrated Security without printing secrets or silently altering environment overrides—matching `RmsMigrationRunner.ValidateLocalDevelopmentTarget`.)*
+*(Proceed ONLY after Stages A, B, C, D, and E have all passed without error. `RMS-BACKEND/Program.cs` builds configuration via `WebApplication.CreateBuilder(args)` with no custom configuration providers, and `RmsMigrationRunner.RunAsync` validates `IHostEnvironment.IsDevelopment()` and `IConfiguration.GetConnectionString("DefaultConnection")` via `RmsMigrationRunner.ValidateLocalDevelopmentTarget`. Stages F, H, and I intentionally pass `--no-launch-profile` to `dotnet run` so `RMS-BACKEND/Properties/launchSettings.json` environment variables are NOT injected, and `Assert-RmsMigrationWorkingDirAndTarget` validates the exact .NET Development configuration precedence before every migration CLI invocation:)*
+
+1. **Environment check (fail closed on conflicts):** Requires `ASPNETCORE_ENVIRONMENT=Development` and rejects any conflicting non-empty `ASPNETCORE_ENVIRONMENT` or `DOTNET_ENVIRONMENT` (never silently overwrites a conflicting override).
+2. **`RMS-BACKEND/appsettings.json`** (required base file).
+3. **`RMS-BACKEND/appsettings.Development.json`** (optional Development override; if present, must be valid UTF-8 JSON and overrides `ConnectionStrings:DefaultConnection` when defined).
+4. **User Secrets** (active in Development **only** when `<UserSecretsId>` is configured in `RMS-BACKEND/RMS-BACKEND.csproj` or an ancestor `Directory.Build.props`/`Directory.Build.targets`; currently `RMS-BACKEND.csproj` defines no `<UserSecretsId>`, so User Secrets are inactive unless configured—if configured, `secrets.json` is resolved and inspected, failing closed if the secrets root or JSON cannot be safely resolved).
+5. **Environment variables** (`ConnectionStrings__DefaultConnection`, `ConnectionStrings:DefaultConnection`, and .NET `EnvironmentVariablesConfigurationProvider` prefix aliases `SQLCONNSTR_DefaultConnection`, `SQLAZURECONNSTR_DefaultConnection`, `MYSQLCONNSTR_DefaultConnection`, `POSTGRESQLCONNSTR_DefaultConnection`, `CUSTOMCONNSTR_DefaultConnection`; fails closed on multiple conflicting connection env vars or unexpected `ASPNETCORE_`/`DOTNET_` connection-string prefixes).
+6. **Launch profile (`RMS-BACKEND/Properties/launchSettings.json`):** Explicitly bypassed by `--no-launch-profile` in Stages F, H, and I (when `-UseLaunchProfile` is explicitly enabled, the guard also resolves the active `commandName: "Project"` profile and validates its `environmentVariables`).
+
+Raw connection strings, passwords, and secrets are **never printed**.
 
 ```powershell
 function Assert-RmsMigrationWorkingDirAndTarget {
-    param([Parameter(Mandatory = $true)][string]$StageLabel)
+    param(
+        [Parameter(Mandatory = $true)][string]$StageLabel,
+        [string]$ExpectedRepoRoot = "C:\Users\basil\Downloads\RMS\RMS",
+        [string]$UserSecretsBaseDir = $(if ($env:APPDATA) { Join-Path $env:APPDATA 'Microsoft\UserSecrets' } else { '' }),
+        [switch]$UseLaunchProfile,
+        [string]$LaunchProfileName = ''
+    )
 
-    $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
-    $currentDir       = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
-    if (-not $currentDir.Equals($expectedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $normRepoRoot = [System.IO.Path]::GetFullPath($ExpectedRepoRoot).TrimEnd('\')
+    $currentDir   = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+    if (-not $currentDir.Equals($normRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
         -not (Test-Path -LiteralPath (Join-Path $currentDir '.git'))) {
-        throw "ABORT (FAIL CLOSED): $StageLabel must run from the RMS Git repository root '$expectedRepoRoot' (current directory: '$currentDir')."
+        throw "ABORT (FAIL CLOSED): $StageLabel must run from the RMS Git repository root '$normRepoRoot' (current directory: '$currentDir')."
     }
-    $backendProj = Join-Path $expectedRepoRoot 'RMS-BACKEND\RMS-BACKEND.csproj'
+    $backendDir  = Join-Path $normRepoRoot 'RMS-BACKEND'
+    $backendProj = Join-Path $backendDir 'RMS-BACKEND.csproj'
     if (-not (Test-Path -LiteralPath $backendProj -PathType Leaf)) {
         throw "ABORT (FAIL CLOSED): Expected backend project file not found at '$backendProj'."
     }
 
-    # Inspect effective connection string (environment override takes precedence over appsettings.json; never print raw connection string or secrets)
-    $connSource = $null
-    $effectiveCs = $null
-    if (-not [string]::IsNullOrWhiteSpace($env:ConnectionStrings__DefaultConnection)) {
-        $connSource  = 'Environment (ConnectionStrings__DefaultConnection)'
-        $effectiveCs = $env:ConnectionStrings__DefaultConnection
-    }
-    else {
-        $appSettingsPath = Join-Path $expectedRepoRoot 'RMS-BACKEND\appsettings.json'
-        if (-not (Test-Path -LiteralPath $appSettingsPath -PathType Leaf)) {
-            throw "ABORT (FAIL CLOSED): Cannot locate '$appSettingsPath' to validate default connection target."
-        }
-        $cfg = (Get-Content -LiteralPath $appSettingsPath -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
-        $connSource  = 'RMS-BACKEND/appsettings.json (ConnectionStrings:DefaultConnection)'
-        $effectiveCs = [string]$cfg.ConnectionStrings.DefaultConnection
-    }
-    if ([string]::IsNullOrWhiteSpace($effectiveCs)) {
-        throw "ABORT (FAIL CLOSED): Effective DefaultConnection from $connSource is empty."
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+
+    # Collect current process environment variables into a case-insensitive map (never print raw values)
+    $effectiveEnv = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $rawEnv = [System.Environment]::GetEnvironmentVariables()
+    foreach ($ek in $rawEnv.Keys) {
+        $effectiveEnv[[string]$ek] = [string]$rawEnv[$ek]
     }
 
+    # Optional launchSettings.json overlay ONLY when -UseLaunchProfile is specified (Stages F/H/I pass --no-launch-profile)
+    $launchProfileSummary = 'disabled (--no-launch-profile)'
+    if ($UseLaunchProfile) {
+        $launchPath = Join-Path $backendDir 'Properties\launchSettings.json'
+        if (-not (Test-Path -LiteralPath $launchPath -PathType Leaf)) {
+            throw "ABORT (FAIL CLOSED): $StageLabel requested launch profile validation, but '$launchPath' does not exist."
+        }
+        try {
+            $launchJson = ([System.IO.File]::ReadAllText($launchPath, $utf8Strict)) | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw "ABORT (FAIL CLOSED): Failed reading or parsing '$launchPath' (malformed JSON or unreadable file; raw contents redacted)."
+        }
+        if ($null -eq $launchJson.profiles) {
+            throw "ABORT (FAIL CLOSED): '$launchPath' has no 'profiles' section."
+        }
+        $selectedProfileName = $null
+        $selectedProfileObj  = $null
+        if (-not [string]::IsNullOrWhiteSpace($LaunchProfileName)) {
+            $pMatch = $launchJson.profiles.PSObject.Properties | Where-Object { $_.Name -ieq $LaunchProfileName } | Select-Object -First 1
+            if ($null -eq $pMatch) {
+                throw "ABORT (FAIL CLOSED): Launch profile '$LaunchProfileName' not found in '$launchPath'."
+            }
+            $selectedProfileName = $pMatch.Name
+            $selectedProfileObj  = $pMatch.Value
+        }
+        else {
+            $pMatch = $launchJson.profiles.PSObject.Properties | Where-Object { $null -ne $_.Value -and [string]$_.Value.commandName -ieq 'Project' } | Select-Object -First 1
+            if ($null -eq $pMatch) {
+                throw "ABORT (FAIL CLOSED): No Project launch profile found in '$launchPath'."
+            }
+            $selectedProfileName = $pMatch.Name
+            $selectedProfileObj  = $pMatch.Value
+        }
+        $launchProfileSummary = "profile '$selectedProfileName' (Properties/launchSettings.json)"
+        if ($null -ne $selectedProfileObj.environmentVariables) {
+            foreach ($evProp in @($selectedProfileObj.environmentVariables.PSObject.Properties)) {
+                if ($null -eq $evProp.Value) {
+                    throw "ABORT (FAIL CLOSED): Launch profile '$selectedProfileName' has null environment variable '$($evProp.Name)'."
+                }
+                # dotnet run applies launchSettings.json environmentVariables to the child process
+                $effectiveEnv[$evProp.Name] = [string]$evProp.Value
+            }
+        }
+    }
+
+    # 1. Validate required Development environment (inspect BOTH ASPNETCORE_ENVIRONMENT and DOTNET_ENVIRONMENT; fail closed on conflict)
+    $aspEnv    = if ($effectiveEnv.ContainsKey('ASPNETCORE_ENVIRONMENT')) { $effectiveEnv['ASPNETCORE_ENVIRONMENT'] } else { '' }
+    $dotnetEnv = if ($effectiveEnv.ContainsKey('DOTNET_ENVIRONMENT')) { $effectiveEnv['DOTNET_ENVIRONMENT'] } else { '' }
+    if ([string]::IsNullOrWhiteSpace($aspEnv) -or -not $aspEnv.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "ABORT (FAIL CLOSED): $StageLabel requires ASPNETCORE_ENVIRONMENT='Development' (observed '$aspEnv'). Do not continue without explicit Development configuration."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($dotnetEnv) -and -not $dotnetEnv.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "ABORT (FAIL CLOSED): $StageLabel detected conflicting DOTNET_ENVIRONMENT='$dotnetEnv' alongside ASPNETCORE_ENVIRONMENT='$aspEnv'. Resolve conflicting environment variables explicitly; do not continue."
+    }
+
+    # Helper to extract ConnectionStrings:DefaultConnection (nested or flat) from a JSON object without printing values
+    function Get-JsonDefaultConnectionOverride {
+        param([object]$JsonObj, [string]$SourceLabel)
+        $hasNested = $false
+        $nestedVal = $null
+        $csProp = $JsonObj.PSObject.Properties | Where-Object { $_.Name -ieq 'ConnectionStrings' } | Select-Object -First 1
+        if ($null -ne $csProp) {
+            if ($null -eq $csProp.Value) {
+                throw "ABORT (FAIL CLOSED): $SourceLabel defines null ConnectionStrings section."
+            }
+            $dcProp = $csProp.Value.PSObject.Properties | Where-Object { $_.Name -ieq 'DefaultConnection' } | Select-Object -First 1
+            if ($null -ne $dcProp) {
+                $hasNested = $true
+                if ($null -eq $dcProp.Value -or -not ($dcProp.Value -is [string])) {
+                    throw "ABORT (FAIL CLOSED): $SourceLabel defines non-string or null ConnectionStrings:DefaultConnection."
+                }
+                $nestedVal = [string]$dcProp.Value
+            }
+        }
+        $hasFlat = $false
+        $flatVal = $null
+        $flatProp = $JsonObj.PSObject.Properties | Where-Object { $_.Name -ieq 'ConnectionStrings:DefaultConnection' } | Select-Object -First 1
+        if ($null -ne $flatProp) {
+            $hasFlat = $true
+            if ($null -eq $flatProp.Value -or -not ($flatProp.Value -is [string])) {
+                throw "ABORT (FAIL CLOSED): $SourceLabel defines non-string or null flat ConnectionStrings:DefaultConnection."
+            }
+            $flatVal = [string]$flatProp.Value
+        }
+        if ($hasNested -and $hasFlat -and $nestedVal -ne $flatVal) {
+            throw "ABORT (FAIL CLOSED): $SourceLabel defines conflicting nested and flat ConnectionStrings:DefaultConnection entries."
+        }
+        if ($hasFlat)   { return [PSCustomObject]@{ Found = $true; Value = $flatVal } }
+        if ($hasNested) { return [PSCustomObject]@{ Found = $true; Value = $nestedVal } }
+        return [PSCustomObject]@{ Found = $false; Value = $null }
+    }
+
+    $connSource  = $null
+    $effectiveCs = $null
+
+    # 2. Layer 1 (lowest precedence): RMS-BACKEND/appsettings.json (REQUIRED)
+    $appSettingsPath = Join-Path $backendDir 'appsettings.json'
+    if (-not (Test-Path -LiteralPath $appSettingsPath -PathType Leaf)) {
+        throw "ABORT (FAIL CLOSED): Required base configuration file '$appSettingsPath' is missing."
+    }
+    try {
+        $baseCfg = ([System.IO.File]::ReadAllText($appSettingsPath, $utf8Strict)) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "ABORT (FAIL CLOSED): Failed reading or parsing '$appSettingsPath' (malformed JSON or unreadable file; raw contents redacted)."
+    }
+    $baseRes = Get-JsonDefaultConnectionOverride -JsonObj $baseCfg -SourceLabel 'RMS-BACKEND/appsettings.json'
+    if ($baseRes.Found) {
+        $connSource  = 'RMS-BACKEND/appsettings.json'
+        $effectiveCs = $baseRes.Value
+    }
+
+    # 3. Layer 2: RMS-BACKEND/appsettings.Development.json (optional file; overrides appsettings.json when present)
+    $devSettingsPath = Join-Path $backendDir 'appsettings.Development.json'
+    if (Test-Path -LiteralPath $devSettingsPath -PathType Leaf) {
+        try {
+            $devCfg = ([System.IO.File]::ReadAllText($devSettingsPath, $utf8Strict)) | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw "ABORT (FAIL CLOSED): Failed reading or parsing '$devSettingsPath' (malformed JSON or unreadable file; raw contents redacted)."
+        }
+        $devRes = Get-JsonDefaultConnectionOverride -JsonObj $devCfg -SourceLabel 'RMS-BACKEND/appsettings.Development.json'
+        if ($devRes.Found) {
+            $connSource  = 'RMS-BACKEND/appsettings.Development.json'
+            $effectiveCs = $devRes.Value
+        }
+    }
+
+    # 4. Layer 3: User Secrets (active in Development ONLY when <UserSecretsId> is configured in csproj or Directory.Build.*)
+    $userSecretsIds = @()
+    $msbuildFiles = @($backendProj)
+    $walkDir = $backendDir
+    while (-not [string]::IsNullOrWhiteSpace($walkDir)) {
+        foreach ($bp in @('Directory.Build.props', 'Directory.Build.targets')) {
+            $cand = Join-Path $walkDir $bp
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $msbuildFiles += $cand }
+        }
+        if ($walkDir.TrimEnd('\').Equals($normRepoRoot, [System.StringComparison]::OrdinalIgnoreCase)) { break }
+        $parent = Split-Path -Path $walkDir -Parent
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $walkDir) { break }
+        $walkDir = $parent
+    }
+    foreach ($mf in $msbuildFiles) {
+        try {
+            [xml]$xDoc = [System.IO.File]::ReadAllText($mf, $utf8Strict)
+        }
+        catch {
+            throw "ABORT (FAIL CLOSED): Failed parsing MSBuild project/props file '$mf' ($($_.Exception.Message))."
+        }
+        $nodes = @($xDoc.SelectNodes('//*[local-name()="UserSecretsId"]'))
+        foreach ($nd in $nodes) {
+            $uid = $nd.InnerText.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($uid)) {
+                if ($uid -match '\$\(') {
+                    throw "ABORT (FAIL CLOSED): Unresolved MSBuild property expression in <UserSecretsId> inside '$mf'. Cannot safely verify User Secrets."
+                }
+                $userSecretsIds += $uid
+            }
+        }
+    }
+    $uniqueSecretIds = @($userSecretsIds | Select-Object -Unique)
+    if ($uniqueSecretIds.Count -gt 1) {
+        throw "ABORT (FAIL CLOSED): Multiple conflicting <UserSecretsId> values detected across MSBuild files."
+    }
+    if ($uniqueSecretIds.Count -eq 1) {
+        $usId = $uniqueSecretIds[0]
+        if ([string]::IsNullOrWhiteSpace($UserSecretsBaseDir)) {
+            throw "ABORT (FAIL CLOSED): <UserSecretsId> is configured in RMS-BACKEND, but User Secrets base directory (APPDATA) cannot be resolved."
+        }
+        $secretsPath = Join-Path (Join-Path $UserSecretsBaseDir $usId) 'secrets.json'
+        if (Test-Path -LiteralPath $secretsPath -PathType Leaf) {
+            try {
+                $secCfg = ([System.IO.File]::ReadAllText($secretsPath, $utf8Strict)) | ConvertFrom-Json -ErrorAction Stop
+            }
+            catch {
+                throw "ABORT (FAIL CLOSED): Failed reading or parsing configured User Secrets file (malformed JSON or unreadable file; raw contents redacted)."
+            }
+            $secRes = Get-JsonDefaultConnectionOverride -JsonObj $secCfg -SourceLabel 'Development User Secrets (secrets.json)'
+            if ($secRes.Found) {
+                $connSource  = 'Development User Secrets (secrets.json)'
+                $effectiveCs = $secRes.Value
+            }
+        }
+    }
+
+    # 5. Layer 4 (highest precedence in Development CLI without command-line ConnectionStrings args): Environment Variables
+    $envConnKeys = @(
+        'ConnectionStrings__DefaultConnection',
+        'ConnectionStrings:DefaultConnection',
+        'SQLCONNSTR_DefaultConnection',
+        'SQLAZURECONNSTR_DefaultConnection',
+        'MYSQLCONNSTR_DefaultConnection',
+        'POSTGRESQLCONNSTR_DefaultConnection',
+        'CUSTOMCONNSTR_DefaultConnection'
+    )
+    $prefixedEnvConnKeys = @(
+        'ASPNETCORE_ConnectionStrings__DefaultConnection',
+        'DOTNET_ConnectionStrings__DefaultConnection',
+        'ASPNETCORE_ConnectionStrings:DefaultConnection',
+        'DOTNET_ConnectionStrings:DefaultConnection'
+    )
+    foreach ($pk in $prefixedEnvConnKeys) {
+        if ($effectiveEnv.ContainsKey($pk) -and -not [string]::IsNullOrWhiteSpace($effectiveEnv[$pk])) {
+            throw "ABORT (FAIL CLOSED): Unexpected prefixed connection-string environment variable '$pk' is set. Resolve explicitly before proceeding."
+        }
+    }
+    $matchedEnvKeys = @()
+    foreach ($ek in $envConnKeys) {
+        if ($effectiveEnv.ContainsKey($ek)) {
+            $matchedEnvKeys += $ek
+        }
+    }
+    if ($matchedEnvKeys.Count -gt 1) {
+        throw "ABORT (FAIL CLOSED): Multiple connection-string environment overrides detected ($($matchedEnvKeys -join ', ')). Resolve conflicting environment overrides explicitly; do not continue."
+    }
+    if ($matchedEnvKeys.Count -eq 1) {
+        $chosenKey   = $matchedEnvKeys[0]
+        $connSource  = "Environment ($chosenKey)"
+        $effectiveCs = $effectiveEnv[$chosenKey]
+    }
+
+    # 6. Validate final effective connection string (never print raw connection string or secrets)
+    if ([string]::IsNullOrWhiteSpace($effectiveCs)) {
+        throw "ABORT (FAIL CLOSED): Effective DefaultConnection from '$connSource' is missing or empty."
+    }
     try {
         $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($effectiveCs)
     }
     catch {
-        throw "ABORT (FAIL CLOSED): Failed to parse effective DefaultConnection from $connSource ($($_.Exception.Message))."
+        throw "ABORT (FAIL CLOSED): Failed to parse effective DefaultConnection from '$connSource' (malformed connection string)."
     }
 
     if (-not $csb.DataSource.Equals('(localdb)\MSSQLLocalDB', [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -1767,15 +2018,23 @@ function Assert-RmsMigrationWorkingDirAndTarget {
         -not [string]::IsNullOrWhiteSpace($csb.UserID) -or
         -not [string]::IsNullOrWhiteSpace($csb.Password) -or
         -not [string]::IsNullOrWhiteSpace($csb.AttachDBFilename)) {
-        throw "ABORT (FAIL CLOSED): $StageLabel effective connection from $connSource does not match required target (localdb)\MSSQLLocalDB / Database=RMS / Windows Integrated Security (no UserID/Password/AttachDBFilename). Resolve environment overrides explicitly; do not continue."
+        throw "ABORT (FAIL CLOSED): $StageLabel effective connection from '$connSource' does not match required target (localdb)\MSSQLLocalDB / Database=RMS / Windows Integrated Security (no UserID/Password/AttachDBFilename). Resolve overrides explicitly; do not continue."
     }
 
-    Write-Host "$StageLabel target validated ($connSource -> $($csb.DataSource) / Database=$($csb.InitialCatalog), Integrated Security)."
+    Write-Host "$StageLabel target validated ($connSource; env=Development; launchProfile=$launchProfileSummary -> $($csb.DataSource) / Database=$($csb.InitialCatalog), Integrated Security)."
 }
 
-Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage F'
+# Do not silently overwrite a pre-existing conflicting ASPNETCORE_ENVIRONMENT or DOTNET_ENVIRONMENT
+if (-not [string]::IsNullOrWhiteSpace($env:ASPNETCORE_ENVIRONMENT) -and -not $env:ASPNETCORE_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing ASPNETCORE_ENVIRONMENT='$($env:ASPNETCORE_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
+if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ENVIRONMENT) -and -not $env:DOTNET_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing DOTNET_ENVIRONMENT='$($env:DOTNET_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
-dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
+
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage F'
+dotnet run --project RMS-BACKEND --no-launch-profile -- --apply-migrations --adopt-existing-baseline
 $adoptExit = $LASTEXITCODE
 if ($adoptExit -ne 0) {
     throw "ABORT: Stage F baseline adoption failed (exit code $adoptExit). Inspect diagnostics above; do not force-apply migrations."
@@ -1783,8 +2042,8 @@ if ($adoptExit -ne 0) {
 Write-Host "Stage F PASS: Baseline adoption exited 0." -ForegroundColor Green
 ```
 
-- **Expected output:** Target validation confirms `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run` exits `0`. SQL log shows `CREATE TABLE [__EFMigrationsHistory] ...` and one `INSERT INTO [__EFMigrationsHistory]` for `20261125205907_InitialRmsSchema` (`ProductVersion = 10.0.15`), with **no** `CREATE TABLE` DDL for application tables (`InitialRmsSchema.Up()` is not executed).
-- **Abort condition:** Wrong repository working directory, missing `RMS-BACKEND.csproj`, mismatched `ConnectionStrings__DefaultConnection` or `appsettings.json` target, `Baseline adoption refused:` with structural diagnostics, any baseline verifier error, or non-zero exit code. Because `RmsSchemaVerifier.VerifyBaselineAsync` is read-only and history creation runs in a single transaction, `RMS` remains unmodified. **Stop, inspect diagnostics, and do not force-apply migrations.**
+- **Expected output:** Target validation confirms effective Development configuration (`appsettings.json` -> `appsettings.Development.json` -> User Secrets if configured -> environment overrides; `--no-launch-profile`) resolves to `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run --no-launch-profile` exits `0`. SQL log shows `CREATE TABLE [__EFMigrationsHistory] ...` and one `INSERT INTO [__EFMigrationsHistory]` for `20261125205907_InitialRmsSchema` (`ProductVersion = 10.0.15`), with **no** `CREATE TABLE` DDL for application tables (`InitialRmsSchema.Up()` is not executed).
+- **Abort condition:** Wrong repository working directory, missing `RMS-BACKEND.csproj`, conflicting `ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT`, malformed JSON/XML/connection string, mismatched override in `appsettings*.json`/User Secrets/environment, `Baseline adoption refused:` with structural diagnostics, any baseline verifier error, or non-zero exit code. Because `RmsSchemaVerifier.VerifyBaselineAsync` is read-only and history creation runs in a single transaction, `RMS` remains unmodified. **Stop, inspect diagnostics, and do not force-apply migrations.**
 
 ### Stage G — Verify Initial Baseline History Row
 
@@ -1812,9 +2071,15 @@ Write-Host "Stage G PASS: Initial baseline history row verified." -ForegroundCol
 if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
     throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Execute Stage F in this same session before Stage H."
 }
-Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage H'
+if (-not [string]::IsNullOrWhiteSpace($env:ASPNETCORE_ENVIRONMENT) -and -not $env:ASPNETCORE_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing ASPNETCORE_ENVIRONMENT='$($env:ASPNETCORE_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
+if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ENVIRONMENT) -and -not $env:DOTNET_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing DOTNET_ENVIRONMENT='$($env:DOTNET_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
-dotnet run --project RMS-BACKEND -- --apply-migrations
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage H'
+dotnet run --project RMS-BACKEND --no-launch-profile -- --apply-migrations
 $convExit = $LASTEXITCODE
 if ($convExit -ne 0) {
     throw "ABORT: Stage H convergence migration failed (exit code $convExit). Keep maintenance mode enabled and follow Section 2 Recovery Plan."
@@ -1822,17 +2087,24 @@ if ($convExit -ne 0) {
 Write-Host "Stage H PASS: Convergence migration exited 0." -ForegroundColor Green
 ```
 
-- **Expected output:** Target validation confirms `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run` exits `0`. EF Core logs `Applying migration '20261126160943_ConvergeRmsSchema'.`, creates `IX_Employees_DepartmentID` and `IX_Employees_ManagerId`, no-ops safely on pre-existing `LoginAttempts` and `CK_RMS_Employees_EmploymentDate`, and records `20261126160943_ConvergeRmsSchema` (`10.0.15`).
-- **Abort condition:** Wrong repository working directory, mismatched connection target, non-zero exit code, or SQL exception. **Keep maintenance mode enabled, inspect diagnostics, and follow Section 2 Recovery Plan.**
+- **Expected output:** Target validation confirms effective Development configuration (`--no-launch-profile`) resolves to `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run --no-launch-profile` exits `0`. EF Core logs `Applying migration '20261126160943_ConvergeRmsSchema'.`, creates `IX_Employees_DepartmentID` and `IX_Employees_ManagerId`, no-ops safely on pre-existing `LoginAttempts` and `CK_RMS_Employees_EmploymentDate`, and records `20261126160943_ConvergeRmsSchema` (`10.0.15`).
+- **Abort condition:** Wrong repository working directory, conflicting environment variables, mismatched effective connection target, non-zero exit code, or SQL exception. **Keep maintenance mode enabled, inspect diagnostics, and follow Section 2 Recovery Plan.**
 
 ### Stage I — Verify Both Migration History Entries & Idempotent No-Op Re-Run
 
-Verify both rows in `dbo.__EFMigrationsHistory`, validate the repository working directory and effective connection target, capture the full output of a second `--apply-migrations` execution (confirming zero migrations were applied via EF Core's `RelationalEventId.MigrationsNotApplied` / `20405` and absence of `Applying migration` / `20402`), and re-verify `dbo.__EFMigrationsHistory` remains identical after the rerun:
+Verify both rows in `dbo.__EFMigrationsHistory`, validate the repository working directory and effective Development connection target (`--no-launch-profile`), capture the full output of a second `--apply-migrations` execution (confirming zero migrations were applied via EF Core's `RelationalEventId.MigrationsNotApplied` / `20405` and absence of `Applying migration` / `20402`), and re-verify `dbo.__EFMigrationsHistory` remains identical after the rerun:
 
 ```powershell
 if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
     throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Execute Stage F in this same session before Stage I."
 }
+if (-not [string]::IsNullOrWhiteSpace($env:ASPNETCORE_ENVIRONMENT) -and -not $env:ASPNETCORE_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing ASPNETCORE_ENVIRONMENT='$($env:ASPNETCORE_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
+if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ENVIRONMENT) -and -not $env:DOTNET_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing DOTNET_ENVIRONMENT='$($env:DOTNET_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
+$env:ASPNETCORE_ENVIRONMENT = 'Development'
 Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage I'
 
 $expectedHist = @(
@@ -1851,8 +2123,7 @@ if ($histRows.Count -ne 2 -or $histRows[0] -ne $expectedHist[0] -or $histRows[1]
     throw "ABORT: Stage I unexpected __EFMigrationsHistory rows before no-op rerun: $($histRows -join ', ')."
 }
 
-$env:ASPNETCORE_ENVIRONMENT = 'Development'
-$noopOut  = dotnet run --project RMS-BACKEND -- --apply-migrations 2>&1
+$noopOut  = dotnet run --project RMS-BACKEND --no-launch-profile -- --apply-migrations 2>&1
 $noopExit = $LASTEXITCODE
 $noopOut | ForEach-Object { Write-Host $_ }
 if ($noopExit -ne 0) {
@@ -2304,29 +2575,38 @@ Write-Host "Stage J PASS: Full structural verification (RmsSchemaVerifier.Verify
   - `$postLog` passes atomic staging, non-zero check, exact strict UTF-8 readback, atomic rename, and post-rename readback, and green `Stage J PASS` prints only after both layers and evidence persistence succeed.
 - **Abort condition:** Wrong repository root or invalid connection target, missing Stage C helper functions or `$preState`, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, non-zero `sqlcmd` exit code, unsupported SQL column type, malformed output, any metric/history/table/fingerprint/sequence/identity discrepancy, or any evidence-file write/readback failure. **Post-adoption log is not finalized; do not reopen writes; execute Section 2 Recovery Plan.**
 
-### Stage K — Run Application Smoke Tests (External Isolation Re-Check & Read/Write Separation)
+### Stage K — Run Application Smoke Tests (Post-Startup External Isolation Proof & Read/Write Separation)
 
-Keep external user traffic **externally blocked** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), `RMS-BACKEND` has **no built-in maintenance-mode middleware**; Stage K therefore enforces an external isolation re-check before host startup and separates strictly read-only checks from authentication operations that write to SQL Server.
+Keep external user traffic **externally blocked** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), `RMS-BACKEND` has **no built-in maintenance-mode middleware**; Stage K therefore enforces a pre-startup gate, starts the backend **under active external isolation**, proves isolation again **while the listener is actually running** before any smoke tests, and separates strictly read-only checks from write-producing authentication endpoints.
 
-#### Mandatory Pre-Startup External Isolation Re-Check (Fail-Closed Gate)
+#### Mandatory Pre-Startup Gate & Post-Startup Live External Isolation Probe (Fail-Closed)
 
-Before starting `RMS-BACKEND`:
-1. Confirm the external ingress-isolation control recorded in Stage A (`$ingressIsolationRecord`) is **still active**, blocking both public gateway ingress and direct network access to backend listener ports (`5190`/`7167` or custom port), permitting only the authorized operator source / local test path.
-2. Re-verify from an independent client/network path if any network/proxy change occurred since Stage A.
-3. **Abort and prohibit starting `RMS-BACKEND`** if external ingress isolation cannot be confirmed.
+1. **Before starting `RMS-BACKEND`:**
+   - Confirm Stage A's external ingress isolation gate (`$ingressIsolationRecord`) passed and that the recorded external controls blocking **both** public gateway ingress and direct backend listener ports (`5190`/`7167` and any configured custom ports) are **still active**.
+   - **Fail-closed:** If Stage A ingress identity, control configuration, or external verification is missing or unconfirmed, **ABORT and prohibit starting `RMS-BACKEND`.**
+2. **Start `RMS-BACKEND` under active external isolation:**
+   - Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping public ingress and direct backend exposure blocked, and confirm clean startup with zero EF Core or SQL Server exceptions.
+3. **IMMEDIATELY after `RMS-BACKEND` is actively listening — BEFORE running Phase K.1 or Phase K.2 smoke tests:**
+   - Perform a **fresh, operator-observed independent external probe** from a separate external client / network path (NOT solely `localhost`) against **BOTH**:
+     1. The **public gateway / reverse proxy** target.
+     2. The **active direct backend listener** (including `5190`, `7167`, and any configured custom ports).
+   - Confirm that **normal external users remain blocked on both paths** while **only the authorized operator testing path** is permitted.
+   - Record the **Stage K post-startup probe observation, exact UTC timestamp, outcome, and operator identity** in `$ingressIsolationRecord` / the change record **separately** from Stage A's pre-adoption observation (do not overwrite Stage A evidence; remember that a PowerShell variable does not independently prove network behavior).
+   - **IMMEDIATE FAIL-CLOSED ABORT:** If **either** the public gateway or the active direct backend listener permits normal user access, **immediately abort smoke testing, stop `RMS-BACKEND` safely, keep external maintenance isolation enabled, and investigate.** Do **not** proceed to Phase K.1, Phase K.2, or Stage L.
 
 #### Phase K.1 — Strictly Read-Only Smoke Tests (Zero Database Writes)
 
-1. **Application host startup (only after external isolation re-check passes):** Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping external user traffic blocked, and confirm clean startup with zero EF Core or SQL Server exceptions.
-2. **Unauthenticated read-only endpoint check (Development):** Request `GET /swagger/v1/swagger.json` and confirm HTTP `200` (verifies HTTP pipeline without executing any database writes; `Program.cs` has no write-producing request-audit middleware).
-3. **Authenticated read-only endpoint checks (ONLY if a pre-existing approved test Bearer session token already exists):**
+*(Proceed ONLY after the Stage K post-startup independent external isolation probe above passes on BOTH public gateway and active direct backend listener.)*
+
+1. **Unauthenticated read-only endpoint check (Development):** Request `GET /swagger/v1/swagger.json` from the authorized operator testing path and confirm HTTP `200` (verifies HTTP pipeline without executing any database writes; `Program.cs` has no write-producing request-audit middleware).
+2. **Authenticated read-only endpoint checks (ONLY if a pre-existing approved test Bearer session token already exists):**
    - `BearerSessionHandler.HandleAuthenticateAsync` queries `dbo.AuthSessions` with `AsNoTracking()` and performs **zero database writes**.
    - **Do NOT call `POST /api/auth/login` during Phase K.1.** Only if a pre-existing, non-revoked, approved test Bearer token is already available, verify read-only `GET` endpoints against the converged database:
      - `GET /api/auth/me` (read-only session + employee lookup)
      - `GET /api/employees` (HR role; read-only employee listing)
      - `GET /api/leavebalance/my-balance` and `GET /api/leavebalance/all` (HR/Board; read-only leave balances)
      - `GET /api/transactions/my-requests` and `GET /api/transactions/all` (HR/Board; read-only transaction history)
-4. **Isolated automated test suites:** Confirm the full automated suites remain green (`dotnet test RMS-BACKEND.Tests/RMS-BACKEND.Tests.csproj` — targets uniquely named disposable `RMS_EF_Test_*` databases only — and `npm test` in `FrontEnd/`).
+3. **Isolated automated test suites:** Confirm the full automated suites remain green (`dotnet test RMS-BACKEND.Tests/RMS-BACKEND.Tests.csproj` — targets uniquely named disposable `RMS_EF_Test_*` databases only — and `npm test` in `FrontEnd/`).
 
 #### Phase K.2 — Optional Write-Producing Authentication Smoke Test (Explicitly Modifies Database)
 
@@ -2344,11 +2624,13 @@ If the change record authorizes a live authentication smoke test:
 
 ### Stage L — Exit Maintenance Mode, Sign-Off & Archive Evidence
 
-Disable external ingress isolation and reopen normal public/frontend access **only after** Stages J and K pass cleanly and the auditable sign-off checklist below is completed and archived in the change record:
+Disable external ingress isolation and reopen normal public/frontend access **only after** Stages J and K pass cleanly, the ingress isolation record contains **BOTH** Stage A pre-adoption evidence **and** Stage K post-startup active-listener probe evidence, explicit approver authorization is recorded, and the auditable sign-off checklist below is completed and archived in the change record:
 
 | Sign-Off / Evidence Item | Required Value / Record |
 | --- | --- |
-| **Stage A / K External Ingress Isolation (`$ingressIsolationRecord`)** | Control name/type, target host/listener, allowed operator source, independent verification client/path, timestamp, PASS |
+| **External Ingress Isolation Architecture & Control** | Ingress architecture, exact control/rule identity, public gateway target, direct backend host/listener & custom ports, authorized operator source, independent external test client/network path |
+| **Stage A Pre-Adoption Isolation Evidence** | Public gateway independent external probe observation, direct-listener policy verification, UTC timestamp, operator identity, PASS |
+| **Stage K Post-Startup Active-Listener Isolation Evidence** | Fresh independent external probe of **BOTH** public gateway and active direct backend listener (`5190`/`7167`/custom) *after* backend startup and *before* smoke tests, separate UTC timestamp, operator identity, PASS |
 | **Stage C Original Baseline** | `$preLog`, `$preStatePath` (`RMS-FP-v2`), capture UTC timestamp |
 | **Stage D Fresh Backup Pair & Manifest** | `$primaryBak`, `$secondaryBak`, SHA-256 (`$hPrimary` == `$hSecondary`), `$backupManifestPath`, Stage E dual `RESTORE VERIFYONLY` PASS |
 | **Physical Storage Independence Attestation** | `$storageAttestation` + operator hardware/UNC topology verification notes |
@@ -2358,7 +2640,7 @@ Disable external ingress isolation and reopen normal public/frontend access **on
 | **Recovery / Rollback Status** | `Not Required` OR `Executed & Recovery Parity PASS` (`RMS_recovery_verification_<ts>.json` / `.txt`) |
 | **Operator Sign-Off** | Name: `________________`, Role: `________________`, UTC Timestamp: `________________` |
 | **Change Approver Sign-Off** | Name: `________________`, Role: `________________`, UTC Timestamp: `________________` |
-| **Public Traffic Reopen Authorization** | Explicit approver authorization recorded (`Authorized to remove external ingress isolation and reopen traffic: Yes / No`) |
+| **Public Traffic Reopen Authorization & Timestamp** | Explicit approver authorization recorded (`Authorized to remove external ingress isolation and reopen traffic: Yes / No`) + exact UTC timestamp external isolation removed and normal traffic reopened: `________________` |
 
 ---
 
@@ -2724,27 +3006,77 @@ finally {
 
 #### Step 2b — Relocation Restore Fallback (`RESTORE FILELISTONLY` + `WITH MOVE`, ONLY When Original MDF/LDF Paths Are Unavailable)
 
-Use this fallback **only** if Step 2's in-place restore cannot write to the original LocalDB data/log file path (e.g., original directory/volume failure). **Never manually delete or overwrite existing database files.** This fallback enforces the exact same Stage D backup identity/hash gate (`Resolve-ApprovedStageDRestoreBackup`), discovers **every** logical data and log file via `RESTORE FILELISTONLY` (never assuming only one MDF and one LDF), verifies the operator-approved destination directory exists and is writable, checks `sys.master_files` across **all** databases on the instance to prevent file-path collisions with any attached database, builds explicit `MOVE` clauses for every logical file, and preserves identical `ONLINE`/`RESTORING` and `finally` `MULTI_USER` fail-closed behavior:
+Use this fallback **only** if Step 2's in-place restore cannot write to the original LocalDB data/log file path (e.g., original directory/volume failure). **Never manually delete or overwrite existing database files.** Prefer an operator-approved **local NTFS destination** accessible to LocalDB's interactive Windows user context (do not invent a destination path).
+
+> **SECURITY CONTEXT & ACCESS DISTINCTION (CRITICAL — DO NOT CONFLATE):**
+> 1. **PowerShell directory probe (`File.WriteAllText` + delete):** Confirms **only** that the current PowerShell security token can create and remove a temporary file in `$RelocationDir`. It does **NOT** prove that the SQL Server / LocalDB process can create database files at the destination.
+> 2. **ACL and path inspection:** Confirms the intended fully qualified path, local NTFS volume, free space, absence of reparse points/junctions/mapped-drive dependencies, and expected NTFS ACLs for the LocalDB interactive Windows user as **supporting pre-check evidence only**.
+> 3. **Backup read access (`RESTORE VERIFYONLY WITH CHECKSUM`):** Confirms **only** that SQL Server / LocalDB can read and checksum-verify the selected Stage D `.bak` file — **not** write permission for the destination MDF/LDF files, and does **not** predict relocation success.
+> 4. **Actual database-file destination access (definitive runtime proof):** The successful execution of `RESTORE DATABASE [RMS] ... WITH MOVE` is the **sole definitive runtime proof** that SQL Server / LocalDB can create and write every relocated database file.
+
+**Mandatory Destination Prerequisites (Verify & Record BEFORE Entering Destructive Restore):**
+- Exact fully qualified operator-approved local NTFS relocation directory (`$RelocationDir`).
+- LocalDB execution/security context (interactive Windows user owning `(localdb)\MSSQLLocalDB`).
+- NTFS ACL inspection confirming expected modify/write permissions for that user (supporting evidence only).
+- Available free space on the destination volume adequate for the summed byte size of all logical files reported by `RESTORE FILELISTONLY`.
+- Local fixed NTFS volume only — **no** mapped-drive-only dependency (`DriveType = Network` / UNC-only rejected).
+- **No** reparse point, directory junction, symbolic link, or mount-point ambiguity along `$RelocationDir`.
+- **No** existing target files and **no** `sys.master_files` collision with any attached database on the instance.
+- Unique planned destination path for **every** logical file returned by `RESTORE FILELISTONLY`.
+
+This fallback enforces the exact same H1 Stage D backup identity/hash gate (`Resolve-ApprovedStageDRestoreBackup`), inspects the relocation path and PowerShell probe (clearly labeled as non-LocalDB supporting checks), checks `RESTORE VERIFYONLY WITH CHECKSUM`, discovers **every** logical file and required byte size via `RESTORE FILELISTONLY`, checks free disk space and `sys.master_files` collisions across **all** databases, builds explicit `MOVE` clauses for every logical file, and preserves identical `ONLINE`/`RESTORING` and `finally` `MULTI_USER` fail-closed behavior:
 
 ```powershell
 $ServerInstance = "(localdb)\MSSQLLocalDB"
 $DatabaseName   = "RMS"
-# Operator-configured relocation directory (must exist, be writable by the LocalDB/interactive Windows user, and not collide with attached DB files)
-$RelocationDir  = "<REQUIRED_OPERATOR_APPROVED_RELOCATION_DIR>"
+# Operator-configured local NTFS relocation directory (must exist, be local fixed NTFS without reparse points, and not collide with attached DB files)
+$RelocationDir  = "<REQUIRED_OPERATOR_APPROVED_LOCAL_NTFS_RELOCATION_DIR>"
 
 if ([string]::IsNullOrWhiteSpace($RelocationDir) -or $RelocationDir -match '^<.*>$' -or -not (Test-Path -LiteralPath $RelocationDir -PathType Container)) {
-    throw "RECOVERY ABORTED (FAIL CLOSED): Configure `$RelocationDir with an existing, operator-approved directory before running relocation restore. RMS was NOT modified."
+    throw "RECOVERY ABORTED (FAIL CLOSED): Configure `$RelocationDir with an existing, operator-approved local NTFS directory before running relocation restore. RMS was NOT modified."
+}
+if ($RelocationDir.StartsWith('\\') -or -not [System.IO.Path]::IsPathRooted($RelocationDir) -or $RelocationDir -notmatch '^[A-Za-z]:\\') {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Relocation directory '$RelocationDir' must be a fully qualified local NTFS path (no UNC or mapped-drive-only dependency). RMS was NOT modified."
 }
 $normRelocDir = [System.IO.Path]::GetFullPath($RelocationDir).TrimEnd('\')
+$relocRoot    = [System.IO.Path]::GetPathRoot($normRelocDir)
+$relocDrive   = New-Object System.IO.DriveInfo($relocRoot)
+if (-not $relocDrive.IsReady -or $relocDrive.DriveType -ne [System.IO.DriveType]::Fixed -or $relocDrive.DriveFormat -ine 'NTFS') {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Relocation volume '$relocRoot' must be a ready, local Fixed NTFS volume (observed DriveType=$($relocDrive.DriveType), Format=$($relocDrive.DriveFormat)). RMS was NOT modified."
+}
 
-# Verify write access to $RelocationDir without touching any database files
-$writeProbe = Join-Path $normRelocDir ("rms_reloc_probe_" + [guid]::NewGuid().ToString('N') + ".tmp")
+# Reject reparse points, directory junctions, symbolic links, or mount points along $normRelocDir
+$walkPath = $normRelocDir
+while (-not [string]::IsNullOrWhiteSpace($walkPath) -and -not $walkPath.Equals($relocRoot.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+    $di = [System.IO.DirectoryInfo]::new($walkPath)
+    if (($di.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Reparse point / junction / mount point detected at '$walkPath'. Use a direct local NTFS path. RMS was NOT modified."
+    }
+    $nextPath = Split-Path -Path $walkPath -Parent
+    if ([string]::IsNullOrWhiteSpace($nextPath) -or $nextPath -eq $walkPath) { break }
+    $walkPath = $nextPath
+}
+
+# Supporting check ONLY: inspect current Windows user, ACL summary, and PowerShell-token temp-file probe (NOT proof of LocalDB write permission)
+$currentPsUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+Write-Host "Supporting pre-check (NOT proof of LocalDB write access): Current PowerShell user='$currentPsUser', RelocationDir='$normRelocDir', Volume='$relocRoot' ($($relocDrive.DriveFormat), FreeBytes=$($relocDrive.AvailableFreeSpace))."
 try {
-    [System.IO.File]::WriteAllText($writeProbe, "probe", (New-Object System.Text.UTF8Encoding($false, $true)))
-    Remove-Item -LiteralPath $writeProbe -Force -ErrorAction Stop
+    $aclSummary = (Get-Acl -LiteralPath $normRelocDir -ErrorAction Stop).Access |
+        Select-Object IdentityReference, FileSystemRights, AccessControlType
+    Write-Host "Supporting pre-check NTFS ACLs on '$normRelocDir' (verify LocalDB interactive user context):"
+    $aclSummary | Format-Table -AutoSize | Out-String | ForEach-Object { Write-Host $_ }
 }
 catch {
-    throw "RECOVERY ABORTED (FAIL CLOSED): Relocation directory '$normRelocDir' is not writable ($($_.Exception.Message)). RMS was NOT modified."
+    throw "RECOVERY ABORTED (FAIL CLOSED): Failed inspecting NTFS ACLs on '$normRelocDir' ($($_.Exception.Message)). RMS was NOT modified."
+}
+$writeProbe = Join-Path $normRelocDir ("rms_ps_token_probe_" + [guid]::NewGuid().ToString('N') + ".tmp")
+try {
+    [System.IO.File]::WriteAllText($writeProbe, "ps-token-probe", (New-Object System.Text.UTF8Encoding($false, $true)))
+    Remove-Item -LiteralPath $writeProbe -Force -ErrorAction Stop
+    Write-Host "Supporting check PASS: Current PowerShell token created and removed probe file in '$normRelocDir' (does NOT prove LocalDB process write permission; RESTORE WITH MOVE is the definitive runtime proof)."
+}
+catch {
+    throw "RECOVERY ABORTED (FAIL CLOSED): PowerShell token could not create/remove temporary probe file in '$normRelocDir' ($($_.Exception.Message)). RMS was NOT modified."
 }
 
 # 1. Enforce exact Stage D backup identity & dual-copy SHA-256 check (reuses Resolve-ApprovedStageDRestoreBackup from Step 2)
@@ -2755,7 +3087,7 @@ $approvedBackup = Resolve-ApprovedStageDRestoreBackup -ManifestPath $BackupManif
 $BackupPath     = $approvedBackup.SelectedPath
 $sqlBackupPath  = $BackupPath.Replace("'", "''")
 
-# 2. Re-verify backup integrity with CHECKSUM before inspecting or altering anything
+# 2. Re-verify backup read access & CHECKSUM integrity (confirms backup readability ONLY, NOT destination write permission)
 $verOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$sqlBackupPath' WITH CHECKSUM;" 2>&1
 $verExit = $LASTEXITCODE
 $verOut | ForEach-Object { Write-Host $_ }
@@ -2763,7 +3095,7 @@ if ($verExit -ne 0 -or (($verOut | ForEach-Object { $_.ToString() }) -join "`n")
     throw "RECOVERY ABORTED (FAIL CLOSED): RESTORE VERIFYONLY WITH CHECKSUM failed for '$BackupPath' (exit code $verExit). RMS was NOT altered."
 }
 
-# 3. Discover EVERY logical file in the backup via RESTORE FILELISTONLY (do not assume only 1 MDF + 1 LDF)
+# 3. Discover EVERY logical file and required byte size in the backup via RESTORE FILELISTONLY (do not assume only 1 MDF + 1 LDF)
 $logicalFiles = @()
 $flConn = New-Object System.Data.SqlClient.SqlConnection("Server=$ServerInstance;Database=master;Integrated Security=True;Pooling=false;")
 try {
@@ -2779,6 +3111,7 @@ try {
                     PhysicalName = [string]$flReader['PhysicalName']
                     Type         = [string]$flReader['Type']
                     FileId       = [int64]$flReader['FileId']
+                    SizeBytes    = [int64]$flReader['Size']
                 }
             }
         }
@@ -2794,6 +3127,14 @@ finally {
 if ($logicalFiles.Count -eq 0 -or -not ($logicalFiles | Where-Object { $_.Type -ieq 'D' }) -or -not ($logicalFiles | Where-Object { $_.Type -ieq 'L' })) {
     throw "RECOVERY ABORTED (FAIL CLOSED): RESTORE FILELISTONLY did not return required data (D) and log (L) files."
 }
+
+$totalRequiredBytes = [int64]0
+foreach ($lf in $logicalFiles) { $totalRequiredBytes += $lf.SizeBytes }
+$freeBytes = (New-Object System.IO.DriveInfo($relocRoot)).AvailableFreeSpace
+if ($totalRequiredBytes -le 0 -or $freeBytes -lt $totalRequiredBytes) {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Insufficient free space on '$relocRoot' (available=$freeBytes bytes, backup logical files require=$totalRequiredBytes bytes). RMS was NOT altered."
+}
+Write-Host "Supporting pre-check: Backup requires $totalRequiredBytes bytes across $($logicalFiles.Count) logical file(s); '$relocRoot' has $freeBytes bytes free."
 
 # 4. Query sys.master_files across ALL databases on master to reject ANY path collision with attached databases
 $attachedOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM sys.master_files;" 2>&1
@@ -2830,7 +3171,7 @@ foreach ($lf in ($logicalFiles | Sort-Object FileId)) {
 $moveSql = $moveClauses -join ", "
 Write-Host "Planned WITH MOVE clauses: $moveSql"
 
-# 5. Inspect pre-restore state on master, execute relocated RESTORE WITH MOVE, and enforce unconditional finally MULTI_USER verification
+# 5. Inspect pre-restore state on master, execute relocated RESTORE WITH MOVE (definitive runtime proof of LocalDB destination access), and enforce unconditional finally MULTI_USER verification
 $preStateOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
 $preStateExit = $LASTEXITCODE
 if ($preStateExit -ne 0) {
@@ -2853,7 +3194,7 @@ try {
     $restOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE DATABASE [$DatabaseName] FROM DISK = N'$sqlBackupPath' WITH REPLACE, RECOVERY, CHECKSUM, STATS = 10, $moveSql;" 2>&1
     $restExit = $LASTEXITCODE
     $restOut | ForEach-Object { Write-Host $_ }
-    if ($restExit -ne 0) { throw "Relocated RESTORE DATABASE failed (exit code $restExit)." }
+    if ($restExit -ne 0) { throw "Relocated RESTORE DATABASE WITH MOVE failed (exit code $restExit). Keep external ingress isolation ENABLED, do NOT start RMS-BACKEND, preserve exact error/exit code, inspect sys.databases from master, do NOT delete MDF/LDF files manually, and do NOT blindly retry with the same target paths." }
     $relocRestoreOk = $true
 }
 finally {
@@ -2876,13 +3217,21 @@ finally {
     $finState = ($finOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
     if ($finExit -ne 0 -or $finState -ne 'ONLINE|MULTI_USER|0') {
         if ($null -eq $relocFinallyFail) { $relocFinallyFail = "Final relocated database state is '$finState' (exit $finExit; expected ONLINE|MULTI_USER|0)." }
-        Write-Error "[finally] CRITICAL: $relocFinallyFail Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+        Write-Error "[finally] CRITICAL: $relocFinallyFail Keep external ingress isolation ENABLED and do NOT start RMS-BACKEND."
     }
     if ($relocRestoreOk -and $null -ne $relocFinallyFail) {
-        throw "RELOCATION RECOVERY FAILED: $relocFinallyFail Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+        throw "RELOCATION RECOVERY FAILED: $relocFinallyFail Keep external ingress isolation ENABLED and do NOT start RMS-BACKEND."
     }
 }
 ```
+
+**Mandatory Failure Behavior if `RESTORE DATABASE ... WITH MOVE` Fails:**
+- Keep external ingress isolation **enabled** and do **not** start `RMS-BACKEND`.
+- Preserve the exact SQL Server error text and `sqlcmd` exit code in the change record.
+- Inspect `RMS` database state from `master` (`sys.databases`), rely on the `finally` `ONLINE|MULTI_USER|0` verification, and escalate to DBA if the database is not safely `ONLINE` and `MULTI_USER`.
+- Do **not** blindly retry with the same target paths, and do **not** manually delete any MDF/LDF files.
+- If switching to the approved secondary Stage D backup copy, invoke it **only** through the exact same H1 `Resolve-ApprovedStageDRestoreBackup` manifest/hash guard.
+- Never claim that a successful PowerShell probe or `RESTORE VERIFYONLY` predicts relocation restore success.
 
 3. **Verify the restored `RMS` database against the ORIGINAL Stage C baseline (Dedicated Recovery Parity Verification):**
    - Confirm Step 2's final output reported `ONLINE|MULTI_USER|0`.
