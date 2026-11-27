@@ -42,12 +42,21 @@ Abort the live adoption immediately and keep maintenance mode active (do **not**
 ### Session Continuity Requirement
 
 - Execute **all Stages A–L sequentially in the SAME elevated Administrator PowerShell session** from the repository root (`C:\Users\basil\Downloads\RMS\RMS`) on the approved branch (`codex/rms-schema-convergence`).
-- Stages share in-session variables (`$sessionQuery`, `$runTs`, `$preLog`, `$preStatePath`, `$preState`, `$primaryBak`, `$secondaryBak`, `$postLog`, `$storageAttestation`, `$env:ASPNETCORE_ENVIRONMENT`).
-- If a shell restarts mid-window, **do not continue blindly**: re-verify Stages A–B and explicitly reconstruct any required variables (or reload `$preStatePath`) before resuming. Each dependent stage checks its prerequisite variables and fails closed if they are missing.
+- Stages share in-session variables (`$ingressIsolationRecord`, `$sessionQuery`, `$runTs`, `$preLog`, `$preStatePath`, `$preState`, `$primaryBak`, `$secondaryBak`, `$hPrimary`, `$hSecondary`, `$backupManifestPath`, `$postLog`, `$storageAttestation`, `$env:ASPNETCORE_ENVIRONMENT`).
+- If a shell restarts mid-window, **do not continue blindly**: re-verify Stages A–B and explicitly reconstruct any required variables (or reload `$preStatePath` and `$backupManifestPath`) before resuming. Each dependent stage checks its prerequisite variables and fails closed if they are missing.
 
-### Stage A — Enable Maintenance Mode & Stop All Application Write Processes
+### Stage A — Enable External Maintenance Isolation & Stop All Application Write Processes
 
-1. Enable maintenance mode (block incoming user/API writes at the reverse proxy, frontend gateway, or host configuration) and announce the maintenance window.
+> **CRITICAL OPERATIONAL PREREQUISITE (NO BUILT-IN MAINTENANCE MIDDLEWARE):** `RMS-BACKEND/Program.cs` has **no built-in maintenance-mode middleware or write-block switch**. External traffic isolation MUST be enforced outside the application throughout **Stages A–K** (including Stage K when `RMS-BACKEND` is started for smoke testing).
+
+1. **Configure and independently verify external traffic isolation BEFORE stopping processes or starting adoption:**
+   - **Identify actual ingress architecture (operator-specific prerequisite):** Document the exact ingress path serving `RMS` in the target environment (reverse proxy, API gateway, load balancer, host firewall, network firewall, or equivalent—do not assume or invent controls not present in your deployment).
+   - **Record the exact isolation control:** Capture the specific control/rule used to block normal user traffic.
+   - **Block BOTH paths:** Block public gateway/proxy ingress **and** block direct network access to the `RMS-BACKEND` listener ports (`5190` HTTP, `7167` HTTPS, or any operator-configured custom port).
+   - **Allow only the authorized operator source:** Permit only the explicitly authorized operator workstation/local test path required for Stage K.1 read-only verification. Keep Phase K.2 (`POST /api/auth/login`, `POST /api/auth/logout`) separately authorized because it writes to SQL Server.
+   - **Verify isolation independently (NOT solely from `localhost`):** Confirm from an **independent external client / separate network path** that both the public gateway and direct backend listener reject normal user traffic, and record timestamped evidence in `$ingressIsolationRecord` (control identity, target host/listener, allowed operator source, independent client verification path, UTC timestamp, and observed blocked result).
+   - **Fail-closed abort gate:** If the actual ingress control cannot be identified, configured, and independently verified, **ABORT immediately and prohibit starting `RMS-BACKEND` or proceeding past Stage A.**
+   - Maintain this external isolation uninterrupted throughout **Stages A–K**; remove it **only in Stage L** after all verification and sign-off gates pass.
 2. Stop all running `RMS-BACKEND` API host instances, known RMS background workers/schedulers, and any RMS frontend development proxy (`vite` / dev server) sending writes to `RMS`.
 3. Inspect running processes using **exact executable and command-line patterns** (`Win32_Process`), distinguishing:
    - **Blockers:** `RMS-BACKEND Host`, `Known RMS Worker / Scheduler`, and `Known RMS Frontend Dev Proxy`.
@@ -1046,6 +1055,31 @@ function Save-VerifiedEvidenceFile {
         if ($null -eq $parsed.Meta -or $null -eq $parsed.Metrics -or $null -eq $parsed.Tables -or $null -eq $parsed.Sequences -or $null -eq $parsed.Ident) {
             throw "ABORT (FAIL CLOSED): JSON readback missing required top-level state section(s) in '$tmpPath'."
         }
+        if ([string]::IsNullOrWhiteSpace([string]$parsed.Meta.CapturedUtc) -or
+            [string]$parsed.Meta.DatabaseState -ne 'ONLINE' -or
+            [string]$parsed.Meta.UserAccess -ne 'MULTI_USER' -or
+            [string]$parsed.Meta.EFHistory -ne 'NULL') {
+            throw "ABORT (FAIL CLOSED): JSON readback failed Stage C Meta invariant validation in '$tmpPath'."
+        }
+        $expectedMetricInvariants = [ordered]@{
+            UserTables                = 9
+            DisabledOrUntrustedChecks = 0
+            DisabledTriggers          = 0
+            TotalChecks               = 13
+            TotalTriggers             = 5
+            ConvergedEmpIndexes       = 0
+        }
+        $parsedMetricProps = @($parsed.Metrics.PSObject.Properties)
+        if ($parsedMetricProps.Count -ne $expectedMetricInvariants.Count) {
+            throw "ABORT (FAIL CLOSED): JSON readback Metrics key count mismatch in '$tmpPath' (expected $($expectedMetricInvariants.Count), got $($parsedMetricProps.Count))."
+        }
+        foreach ($mp in $parsedMetricProps) {
+            if (-not $expectedMetricInvariants.Contains($mp.Name) -or
+                $null -eq $mp.Value -or -not ($mp.Value -is [int] -or $mp.Value -is [long]) -or
+                [int]$mp.Value -ne $expectedMetricInvariants[$mp.Name]) {
+                throw "ABORT (FAIL CLOSED): JSON readback failed Stage C Metric invariant validation for '$($mp.Name)' in '$tmpPath'."
+            }
+        }
         $parsedTableProps = @($parsed.Tables.PSObject.Properties)
         if ($parsedTableProps.Count -ne $script:RmsExpectedTableColumns.Count) {
             throw "ABORT (FAIL CLOSED): JSON readback table count mismatch in '$tmpPath' (expected $($script:RmsExpectedTableColumns.Count), got $($parsedTableProps.Count))."
@@ -1255,8 +1289,21 @@ Take a **brand-new** backup of the quiesced `RMS` database immediately prior to 
       - A remote UNC share whose backend storage shares the same failure domain as the database's active data/log files.
     - **Mandatory operator attestation:** Before Stage D is considered complete, the operator must physically verify the backup storage topology and record an explicit storage-independence attestation (`$OperatorPhysicalStorageAttestation` / `$ConfirmUncIsIndependentStorage`) in the change record. Underlying physical hardware independence remains **`NOT PROVEN`** until that operator verification is actually performed and archived.
 - **No same-disk override:** A shared Windows-visible disk causes an **unconditional abort**. A same-disk backup may be kept as an extra convenience copy, but it cannot satisfy the mandatory independent-copy prerequisite.
+- **LocalDB Security Context, UAC Mapped Drives, and UNC Access Limitation:**
+  - `(localdb)\MSSQLLocalDB` runs under the **interactive Windows user's security context** (not `NT SERVICE\MSSQLSERVER`).
+  - Mapped network drive letters (e.g., `Z:\`) may **not** be visible consistently across elevated Administrator and non-elevated UAC tokens; use direct physical drive paths or full UNC paths (`\\server\share\...`), never assuming a mapped drive letter works across token elevation boundaries.
+  - UNC share accessibility depends on the exact SMB credentials and share/NTFS permissions available to the actual LocalDB process.
+  - **A successful `Copy-Item` by the operator (or visibility in File Explorer) does NOT prove that SQL Server / LocalDB can read or verify the same UNC path.** Stage D (`BACKUP DATABASE`) and Stage E (`RESTORE VERIFYONLY WITH CHECKSUM` on **both** `$primaryBak` and `$secondaryBak`) must prove actual SQL Server / LocalDB access—otherwise abort immediately.
+- **Persisted Stage D Backup Manifest (`RMS_backup_manifest_<bakTs>.json`):** Stage D writes a readback-verified JSON manifest (via `Save-VerifiedEvidenceFile`) recording the change-window `$runTs`, backup timestamp, exact full paths, byte lengths, SHA-256 hashes of both copies, backup options (`COPY_ONLY`, `CHECKSUM`), and `$storageAttestation`. Section 2 Recovery Step 2 programmatically enforces this manifest so no stale, arbitrary, or historical Phase 3 backup can ever be restored accidentally.
 
 ```powershell
+if ([string]::IsNullOrWhiteSpace($runTs)) {
+    throw "ABORT (FAIL CLOSED): Stage C `$runTs is not set in this PowerShell session. Run Stage C before Stage D."
+}
+if ($null -eq (Get-Command -Name 'Save-VerifiedEvidenceFile' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "ABORT (FAIL CLOSED): Stage C Save-VerifiedEvidenceFile helper is not loaded in this session. Run Stage C before Stage D."
+}
+
 $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
 $repoRoot         = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
 if (-not $repoRoot.Equals($expectedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -1573,8 +1620,8 @@ if ($secondaryLen -le 0 -or $secondaryLen -ne $primaryLen) {
     throw "ABORT: Backup file length mismatch or zero-byte secondary copy (primary=$primaryLen bytes, secondary=$secondaryLen bytes)."
 }
 
-$hPrimary   = (Get-FileHash -LiteralPath $primaryBak -Algorithm SHA256).Hash
-$hSecondary = (Get-FileHash -LiteralPath $secondaryBak -Algorithm SHA256).Hash
+$hPrimary   = (Get-FileHash -LiteralPath $primaryBak -Algorithm SHA256).Hash.ToUpperInvariant()
+$hSecondary = (Get-FileHash -LiteralPath $secondaryBak -Algorithm SHA256).Hash.ToUpperInvariant()
 Get-Item -LiteralPath $primaryBak, $secondaryBak | Select-Object FullName, Length, CreationTime
 Write-Output "Primary SHA256:   $hPrimary"
 Write-Output "Secondary SHA256: $hSecondary"
@@ -1582,6 +1629,44 @@ Write-Output "Storage Record:   $storageAttestation"
 if ($hPrimary -ne $hSecondary) {
     throw "ABORT: SHA-256 mismatch between primary and off-project backup copies!"
 }
+
+# Persist readback-verified Stage D backup manifest for fail-closed Recovery Step 2 identity/hash enforcement
+$backupManifestPath = Join-Path $outputsDir "RMS_backup_manifest_$bakTs.json"
+$backupManifest = [ordered]@{
+    ManifestVersion    = 'RMS-BAK-v1'
+    ChangeWindowRunId  = $runTs
+    BackupTimestamp    = $bakTs
+    CreatedUtc         = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    ServerInstance     = '(localdb)\MSSQLLocalDB'
+    DatabaseName       = 'RMS'
+    BackupOptions      = @('COPY_ONLY', 'CHECKSUM')
+    PrimaryBackup      = [ordered]@{
+        FullPath    = [System.IO.Path]::GetFullPath($primaryBak)
+        FileName    = [System.IO.Path]::GetFileName($primaryBak)
+        LengthBytes = [int64]$primaryLen
+        Sha256      = $hPrimary
+    }
+    SecondaryBackup    = [ordered]@{
+        FullPath    = [System.IO.Path]::GetFullPath($secondaryBak)
+        FileName    = [System.IO.Path]::GetFileName($secondaryBak)
+        LengthBytes = [int64]$secondaryLen
+        Sha256      = $hSecondary
+    }
+    StorageAttestation = $storageAttestation
+}
+$manifestJson = $backupManifest | ConvertTo-Json -Depth 6
+Save-VerifiedEvidenceFile -DestinationPath $backupManifestPath -Content $manifestJson
+
+$manifestUtf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+$manifestVerify     = [System.IO.File]::ReadAllText($backupManifestPath, $manifestUtf8Strict) | ConvertFrom-Json -ErrorAction Stop
+if ($manifestVerify.ManifestVersion -ne 'RMS-BAK-v1' -or
+    $manifestVerify.ChangeWindowRunId -ne $runTs -or
+    $manifestVerify.PrimaryBackup.Sha256 -ne $hPrimary -or
+    $manifestVerify.SecondaryBackup.Sha256 -ne $hSecondary -or
+    [string]::IsNullOrWhiteSpace([string]$manifestVerify.StorageAttestation)) {
+    throw "ABORT (FAIL CLOSED): Stage D backup manifest '$backupManifestPath' failed semantic readback verification."
+}
+Write-Host "Stage D PASS: Fresh COPY_ONLY/CHECKSUM backup pair verified by SHA-256 and manifest persisted ($backupManifestPath)." -ForegroundColor Green
 ```
 
 - **Expected output:**
@@ -1589,19 +1674,19 @@ if ($hPrimary -ne $hSecondary) {
   - For local external drives: `Windows-visible disk separation check passed; underlying physical storage independence requires operator verification.` plus recorded operator attestation.
   - For UNC shares: `UNC OPERATOR ATTESTATION RECORDED — AUTOMATED PHYSICAL INDEPENDENCE NOT PROVEN.` plus recorded operator attestation.
   - `BACKUP DATABASE successfully processed ...` with `sqlcmd` exit code `0`.
-  - Both `$primaryBak` and `$secondaryBak` exist with equal non-zero `Length` and identical `SHA256` hashes, and `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS`.
-- **Abort condition:** Wrong working directory or missing `outputs/`, unconfigured placeholder path or missing operator attestation, unreachable external directory, `$secondaryBak` at or inside the repository root, any NTFS mount point/junction/reparse point along repository/DB-file/backup paths, `sys.master_files` query failure or missing data/log files, any unavailable RMS database file path, any unmappable local volume or `Get-Partition` / `DiskNumber` failure, local/loopback/DNS-aliased UNC host, UNC host matching an active RMS database file host, unconfirmed UNC share, **any shared Windows-visible disk with the repository or any RMS data/log file** (unconditional abort — no override), non-zero `sqlcmd` exit code, missing or zero-byte file, length mismatch, copy error, or SHA-256 mismatch. **Abort immediately; do not proceed to Stage E or Stage F.**
+  - Both `$primaryBak` and `$secondaryBak` exist with equal non-zero `Length` and identical `SHA256` hashes, `$secondaryBak` resides strictly outside `C:\Users\basil\Downloads\RMS\RMS`, and `$backupManifestPath` passes strict UTF-8 atomic write + semantic readback verification.
+- **Abort condition:** Missing Stage C `$runTs` or `Save-VerifiedEvidenceFile`, wrong working directory or missing `outputs/`, unconfigured placeholder path or missing operator attestation, unreachable external directory, `$secondaryBak` at or inside the repository root, any NTFS mount point/junction/reparse point along repository/DB-file/backup paths, `sys.master_files` query failure or missing data/log files, any unavailable RMS database file path, any unmappable local volume or `Get-Partition` / `DiskNumber` failure, local/loopback/DNS-aliased UNC host, UNC host matching an active RMS database file host, unconfirmed UNC share, **any shared Windows-visible disk with the repository or any RMS data/log file** (unconditional abort — no override), non-zero `sqlcmd` exit code, missing or zero-byte file, length mismatch, copy error, SHA-256 mismatch, or backup manifest persistence/readback failure. **Abort immediately; do not proceed to Stage E or Stage F.**
 
 ### Stage E — Verify Both Fresh Backups with `RESTORE VERIFYONLY WITH CHECKSUM`
 
-Verify the integrity of **both** the primary fresh backup and the independent off-project copy before executing any database modification:
+Verify the integrity of **both** the primary fresh backup and the independent off-project copy before executing any database modification (also proving that the actual SQL Server / LocalDB process can read both paths, including any UNC share):
 
 ```powershell
 if ([string]::IsNullOrWhiteSpace($primaryBak) -or [string]::IsNullOrWhiteSpace($secondaryBak)) {
     throw "ABORT: `$primaryBak and `$secondaryBak must be set from Stage D in this same PowerShell session before running Stage E."
 }
-if ([string]::IsNullOrWhiteSpace($storageAttestation)) {
-    throw "ABORT: Stage D `$storageAttestation is missing; confirm Stage D completed cleanly before running Stage E."
+if ([string]::IsNullOrWhiteSpace($storageAttestation) -or [string]::IsNullOrWhiteSpace($backupManifestPath) -or -not (Test-Path -LiteralPath $backupManifestPath -PathType Leaf)) {
+    throw "ABORT: Stage D `$storageAttestation or persisted backup manifest `$backupManifestPath is missing; confirm Stage D completed cleanly before running Stage E."
 }
 
 foreach ($candidate in @($primaryBak, $secondaryBak)) {
@@ -1631,9 +1716,64 @@ Re-confirm zero active SQL sessions on `RMS` (Stage B query with `$LASTEXITCODE`
 
 ### Stage F — Run Hardened Baseline Adoption
 
-*(Proceed ONLY after Stages A, B, C, D, and E have all passed without error.)*
+*(Proceed ONLY after Stages A, B, C, D, and E have all passed without error. Validates repository root, `RMS-BACKEND\RMS-BACKEND.csproj`, and effective connection target `(localdb)\MSSQLLocalDB` / `Database=RMS` / Windows Integrated Security without printing secrets or silently altering environment overrides—matching `RmsMigrationRunner.ValidateLocalDevelopmentTarget`.)*
 
 ```powershell
+function Assert-RmsMigrationWorkingDirAndTarget {
+    param([Parameter(Mandatory = $true)][string]$StageLabel)
+
+    $expectedRepoRoot = [System.IO.Path]::GetFullPath("C:\Users\basil\Downloads\RMS\RMS").TrimEnd('\')
+    $currentDir       = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+    if (-not $currentDir.Equals($expectedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not (Test-Path -LiteralPath (Join-Path $currentDir '.git'))) {
+        throw "ABORT (FAIL CLOSED): $StageLabel must run from the RMS Git repository root '$expectedRepoRoot' (current directory: '$currentDir')."
+    }
+    $backendProj = Join-Path $expectedRepoRoot 'RMS-BACKEND\RMS-BACKEND.csproj'
+    if (-not (Test-Path -LiteralPath $backendProj -PathType Leaf)) {
+        throw "ABORT (FAIL CLOSED): Expected backend project file not found at '$backendProj'."
+    }
+
+    # Inspect effective connection string (environment override takes precedence over appsettings.json; never print raw connection string or secrets)
+    $connSource = $null
+    $effectiveCs = $null
+    if (-not [string]::IsNullOrWhiteSpace($env:ConnectionStrings__DefaultConnection)) {
+        $connSource  = 'Environment (ConnectionStrings__DefaultConnection)'
+        $effectiveCs = $env:ConnectionStrings__DefaultConnection
+    }
+    else {
+        $appSettingsPath = Join-Path $expectedRepoRoot 'RMS-BACKEND\appsettings.json'
+        if (-not (Test-Path -LiteralPath $appSettingsPath -PathType Leaf)) {
+            throw "ABORT (FAIL CLOSED): Cannot locate '$appSettingsPath' to validate default connection target."
+        }
+        $cfg = (Get-Content -LiteralPath $appSettingsPath -Raw -Encoding UTF8 -ErrorAction Stop) | ConvertFrom-Json -ErrorAction Stop
+        $connSource  = 'RMS-BACKEND/appsettings.json (ConnectionStrings:DefaultConnection)'
+        $effectiveCs = [string]$cfg.ConnectionStrings.DefaultConnection
+    }
+    if ([string]::IsNullOrWhiteSpace($effectiveCs)) {
+        throw "ABORT (FAIL CLOSED): Effective DefaultConnection from $connSource is empty."
+    }
+
+    try {
+        $csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($effectiveCs)
+    }
+    catch {
+        throw "ABORT (FAIL CLOSED): Failed to parse effective DefaultConnection from $connSource ($($_.Exception.Message))."
+    }
+
+    if (-not $csb.DataSource.Equals('(localdb)\MSSQLLocalDB', [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $csb.InitialCatalog.Equals('RMS', [System.StringComparison]::Ordinal) -or
+        $csb.InitialCatalog.StartsWith('RMS_EF_Test_', [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $csb.IntegratedSecurity -or
+        -not [string]::IsNullOrWhiteSpace($csb.UserID) -or
+        -not [string]::IsNullOrWhiteSpace($csb.Password) -or
+        -not [string]::IsNullOrWhiteSpace($csb.AttachDBFilename)) {
+        throw "ABORT (FAIL CLOSED): $StageLabel effective connection from $connSource does not match required target (localdb)\MSSQLLocalDB / Database=RMS / Windows Integrated Security (no UserID/Password/AttachDBFilename). Resolve environment overrides explicitly; do not continue."
+    }
+
+    Write-Host "$StageLabel target validated ($connSource -> $($csb.DataSource) / Database=$($csb.InitialCatalog), Integrated Security)."
+}
+
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage F'
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
 dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
 $adoptExit = $LASTEXITCODE
@@ -1643,8 +1783,8 @@ if ($adoptExit -ne 0) {
 Write-Host "Stage F PASS: Baseline adoption exited 0." -ForegroundColor Green
 ```
 
-- **Expected output:** Exit code `0`. SQL log shows `CREATE TABLE [__EFMigrationsHistory] ...` and one `INSERT INTO [__EFMigrationsHistory]` for `20261125205907_InitialRmsSchema` (`ProductVersion = 10.0.15`), with **no** `CREATE TABLE` DDL for application tables (`InitialRmsSchema.Up()` is not executed).
-- **Abort condition:** `Baseline adoption refused:` with structural diagnostics, any baseline verifier error, or non-zero exit code. Because `RmsSchemaVerifier.VerifyBaselineAsync` is read-only and history creation runs in a single transaction, `RMS` remains unmodified. **Stop, inspect diagnostics, and do not force-apply migrations.**
+- **Expected output:** Target validation confirms `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run` exits `0`. SQL log shows `CREATE TABLE [__EFMigrationsHistory] ...` and one `INSERT INTO [__EFMigrationsHistory]` for `20261125205907_InitialRmsSchema` (`ProductVersion = 10.0.15`), with **no** `CREATE TABLE` DDL for application tables (`InitialRmsSchema.Up()` is not executed).
+- **Abort condition:** Wrong repository working directory, missing `RMS-BACKEND.csproj`, mismatched `ConnectionStrings__DefaultConnection` or `appsettings.json` target, `Baseline adoption refused:` with structural diagnostics, any baseline verifier error, or non-zero exit code. Because `RmsSchemaVerifier.VerifyBaselineAsync` is read-only and history creation runs in a single transaction, `RMS` remains unmodified. **Stop, inspect diagnostics, and do not force-apply migrations.**
 
 ### Stage G — Verify Initial Baseline History Row
 
@@ -1669,6 +1809,10 @@ Write-Host "Stage G PASS: Initial baseline history row verified." -ForegroundCol
 ### Stage H — Apply Phase 2 Convergence Migration
 
 ```powershell
+if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Execute Stage F in this same session before Stage H."
+}
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage H'
 $env:ASPNETCORE_ENVIRONMENT = 'Development'
 dotnet run --project RMS-BACKEND -- --apply-migrations
 $convExit = $LASTEXITCODE
@@ -1678,14 +1822,19 @@ if ($convExit -ne 0) {
 Write-Host "Stage H PASS: Convergence migration exited 0." -ForegroundColor Green
 ```
 
-- **Expected output:** Exit code `0`. EF Core logs `Applying migration '20261126160943_ConvergeRmsSchema'.`, creates `IX_Employees_DepartmentID` and `IX_Employees_ManagerId`, no-ops safely on pre-existing `LoginAttempts` and `CK_RMS_Employees_EmploymentDate`, and records `20261126160943_ConvergeRmsSchema` (`10.0.15`).
-- **Abort condition:** Non-zero exit code or SQL exception. **Keep maintenance mode enabled, inspect diagnostics, and follow Section 2 Recovery Plan.**
+- **Expected output:** Target validation confirms `(localdb)\MSSQLLocalDB` / `Database=RMS` / Integrated Security, and `dotnet run` exits `0`. EF Core logs `Applying migration '20261126160943_ConvergeRmsSchema'.`, creates `IX_Employees_DepartmentID` and `IX_Employees_ManagerId`, no-ops safely on pre-existing `LoginAttempts` and `CK_RMS_Employees_EmploymentDate`, and records `20261126160943_ConvergeRmsSchema` (`10.0.15`).
+- **Abort condition:** Wrong repository working directory, mismatched connection target, non-zero exit code, or SQL exception. **Keep maintenance mode enabled, inspect diagnostics, and follow Section 2 Recovery Plan.**
 
 ### Stage I — Verify Both Migration History Entries & Idempotent No-Op Re-Run
 
-Verify both rows in `dbo.__EFMigrationsHistory`, capture the full output of a second `--apply-migrations` execution (confirming zero migrations were applied via EF Core's `RelationalEventId.MigrationsNotApplied` / `20405` and absence of `Applying migration` / `20402`), and re-verify `dbo.__EFMigrationsHistory` remains identical after the rerun:
+Verify both rows in `dbo.__EFMigrationsHistory`, validate the repository working directory and effective connection target, capture the full output of a second `--apply-migrations` execution (confirming zero migrations were applied via EF Core's `RelationalEventId.MigrationsNotApplied` / `20405` and absence of `Applying migration` / `20402`), and re-verify `dbo.__EFMigrationsHistory` remains identical after the rerun:
 
 ```powershell
+if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Execute Stage F in this same session before Stage I."
+}
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage I'
+
 $expectedHist = @(
     '20261125205907_InitialRmsSchema|10.0.15',
     '20261126160943_ConvergeRmsSchema|10.0.15'
@@ -1742,7 +1891,7 @@ Stage J enforces **two mandatory, complementary verification layers** while main
 
 1. **Full structural verification (`RmsSchemaVerifier.VerifyConvergedAsync` via `--verify-converged-schema`):**
    - Command: `dotnet run --project RMS-BACKEND -- --verify-converged-schema`
-   - **Strictly read-only:** Dispatched before migration, adoption, seeding, and HTTP startup paths in `Program.cs`. Executes only `RmsSchemaVerifier.VerifyConvergedAsync` (22 read-only `SELECT` queries covering all 9 tables, 57 columns, 9 PKs, 12 FKs, 13 check constraints, 3 defaults, 0 computed columns, 2 sequences, 5 trigger bodies, 18 lookup seed rows, `Employees(Code)` uniqueness, the 8 converged indexes, and unknown-object rejection). It **does not** repair, adopt, migrate, seed, or start the HTTP server.
+   - **Strictly read-only:** Dispatched before migration, adoption, seeding, and HTTP startup paths in `Program.cs`. Executes only `RmsSchemaVerifier.VerifyConvergedAsync` (21 read-only `SELECT` queries covering all 9 tables, 57 columns, 9 PKs, 12 FKs, 13 check constraints, 3 defaults, 0 computed columns, 2 sequences, 5 trigger bodies, 18 lookup seed rows, `Employees(Code)` uniqueness, the 8 converged indexes, and unknown-object rejection). It **does not** repair, adopt, migrate, seed, or start the HTTP server.
    - **Exit code contract:**
      - `0`: Zero structural verification errors (`VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).` on stdout).
      - `1`: Structural verification errors (`VERIFY_CONVERGED_SCHEMA FAIL: ...` on stderr) or database connection/verification error (`VERIFY_CONVERGED_SCHEMA ERROR: ...` on stderr).
@@ -1766,11 +1915,27 @@ if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Func
 }
 if ($null -eq $preState) {
     if (-not [string]::IsNullOrWhiteSpace($preStatePath) -and (Test-Path -LiteralPath $preStatePath -PathType Leaf)) {
+        $expectedStageCMetrics = [ordered]@{
+            UserTables                = 9
+            DisabledOrUntrustedChecks = 0
+            DisabledTriggers          = 0
+            TotalChecks               = 13
+            TotalTriggers             = 5
+            ConvergedEmpIndexes       = 0
+        }
         $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-        $loadedRaw  = [System.IO.File]::ReadAllText($preStatePath, $utf8Strict)
-        $loaded     = $loadedRaw | ConvertFrom-Json -ErrorAction Stop
+        try {
+            $loadedRaw = [System.IO.File]::ReadAllText($preStatePath, $utf8Strict)
+            $loaded    = $loadedRaw | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw "ABORT (FAIL CLOSED): Failed reading or deserializing Stage C baseline '$preStatePath' ($($_.Exception.Message))."
+        }
         if ($loaded.FingerprintVersion -ne $script:RmsFingerprintVersion) {
             throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath FingerprintVersion '$($loaded.FingerprintVersion)' does not match expected '$($script:RmsFingerprintVersion)'. Refusing cross-version comparison."
+        }
+        if ($null -eq $loaded.Meta -or $null -eq $loaded.Metrics -or $null -eq $loaded.Tables -or $null -eq $loaded.Sequences -or $null -eq $loaded.Ident) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath is missing required top-level section(s)."
         }
         $preState = [ordered]@{
             FingerprintVersion = [string]$loaded.FingerprintVersion
@@ -1780,12 +1945,59 @@ if ($null -eq $preState) {
             Sequences          = [ordered]@{}
             Ident              = [ordered]@{}
         }
-        $loaded.Meta.PSObject.Properties      | ForEach-Object { $preState.Meta[$_.Name] = [string]$_.Value }
-        $loaded.Metrics.PSObject.Properties   | ForEach-Object { $preState.Metrics[$_.Name] = [int]$_.Value }
+
+        # Validate reloaded original Meta section
+        foreach ($mp in @($loaded.Meta.PSObject.Properties)) {
+            if ($null -eq $mp.Value -or -not ($mp.Value -is [string])) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Meta.$($mp.Name) is null or non-string."
+            }
+            $preState.Meta[$mp.Name] = [string]$mp.Value
+        }
+        if (-not $preState.Meta.Contains('CapturedUtc') -or [string]::IsNullOrWhiteSpace($preState.Meta['CapturedUtc'])) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Meta.CapturedUtc is missing or empty."
+        }
+        if (-not $preState.Meta.Contains('DatabaseState') -or $preState.Meta['DatabaseState'] -ne 'ONLINE') {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Meta.DatabaseState must equal 'ONLINE' (got '$($preState.Meta['DatabaseState'])')."
+        }
+        if (-not $preState.Meta.Contains('UserAccess') -or $preState.Meta['UserAccess'] -ne 'MULTI_USER') {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Meta.UserAccess must equal 'MULTI_USER' (got '$($preState.Meta['UserAccess'])')."
+        }
+        if (-not $preState.Meta.Contains('EFHistory') -or $preState.Meta['EFHistory'] -ne 'NULL') {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Meta.EFHistory must equal 'NULL' (got '$($preState.Meta['EFHistory'])')."
+        }
+
+        # Validate reloaded original Metrics section (exact 6 keys, integer types, Stage C pre-adoption invariants)
+        $loadedMetricProps = @($loaded.Metrics.PSObject.Properties)
+        if ($loadedMetricProps.Count -ne $expectedStageCMetrics.Count) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath Metrics key count ($($loadedMetricProps.Count)) does not match expected $($expectedStageCMetrics.Count)."
+        }
+        foreach ($mp in $loadedMetricProps) {
+            $mName = $mp.Name
+            $mVal  = $mp.Value
+            if (-not $expectedStageCMetrics.Contains($mName)) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath contains unexpected metric key '$mName'."
+            }
+            if ($null -eq $mVal -or -not ($mVal -is [int] -or $mVal -is [long])) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath metric '$mName' has non-integer or malformed value '$mVal'."
+            }
+            $mInt = [int]$mVal
+            if ($mInt -ne $expectedStageCMetrics[$mName]) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath metric '$mName' value ($mInt) violates accepted Stage C pre-adoption invariant ($($expectedStageCMetrics[$mName]))."
+            }
+            $preState.Metrics[$mName] = $mInt
+        }
+        foreach ($reqMetric in $expectedStageCMetrics.Keys) {
+            if (-not $preState.Metrics.Contains($reqMetric)) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath missing required metric '$reqMetric'."
+            }
+        }
+
+        # Validate reloaded original Tables (9 tables / 57 columns)
         $loadedTableProps = @($loaded.Tables.PSObject.Properties)
         if ($loadedTableProps.Count -ne $script:RmsExpectedTableColumns.Count) {
             throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath table count ($($loadedTableProps.Count)) does not match expected $($script:RmsExpectedTableColumns.Count)."
         }
+        $loadedTotalCols = 0
         foreach ($prop in $loadedTableProps) {
             $tName = $prop.Name
             $tVal  = $prop.Value
@@ -1794,13 +2006,14 @@ if ($null -eq $preState) {
             }
             $expCols = $script:RmsExpectedTableColumns[$tName]
             if ($null -eq $tVal -or
-                $null -eq $tVal.RowCount -or [int64]$tVal.RowCount -lt 0 -or
-                $null -eq $tVal.ColumnCount -or [int]$tVal.ColumnCount -ne $expCols -or
+                $null -eq $tVal.RowCount -or -not ($tVal.RowCount -is [int] -or $tVal.RowCount -is [long]) -or [int64]$tVal.RowCount -lt 0 -or
+                $null -eq $tVal.ColumnCount -or -not ($tVal.ColumnCount -is [int] -or $tVal.ColumnCount -is [long]) -or [int]$tVal.ColumnCount -ne $expCols -or
                 [string]$tVal.FormatVersion -ne $script:RmsFingerprintVersion -or
                 [string]$tVal.Sha256 -notmatch '^[0-9a-f]{64}$' -or
                 [string]$tVal.SchemaSha256 -notmatch '^[0-9a-f]{64}$') {
                 throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath contains invalid RMS-FP-v2 fingerprint metadata for table '$tName'."
             }
+            $loadedTotalCols += [int]$tVal.ColumnCount
             $preState.Tables[$tName] = [ordered]@{
                 FormatVersion = [string]$tVal.FormatVersion
                 RowCount      = [int64]$tVal.RowCount
@@ -1809,8 +2022,34 @@ if ($null -eq $preState) {
                 SchemaSha256  = [string]$tVal.SchemaSha256
             }
         }
-        $loaded.Sequences.PSObject.Properties | ForEach-Object { $preState.Sequences[$_.Name] = [long]$_.Value }
-        $loaded.Ident.PSObject.Properties     | ForEach-Object { $preState.Ident[$_.Name] = [long]$_.Value }
+        if ($loadedTotalCols -ne 57) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath total column count ($loadedTotalCols) does not match expected 57."
+        }
+
+        # Validate reloaded original Sequences and Statuses identity
+        foreach ($sp in @($loaded.Sequences.PSObject.Properties)) {
+            if ($null -eq $sp.Value -or -not ($sp.Value -is [int] -or $sp.Value -is [long])) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath sequence '$($sp.Name)' has non-integer or malformed value."
+            }
+            $preState.Sequences[$sp.Name] = [long]$sp.Value
+        }
+        foreach ($reqSeq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
+            if (-not $preState.Sequences.Contains($reqSeq)) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath missing required sequence '$reqSeq'."
+            }
+        }
+        if ($preState.Sequences.Count -ne 2) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath sequence count ($($preState.Sequences.Count)) does not match expected 2."
+        }
+        foreach ($ip in @($loaded.Ident.PSObject.Properties)) {
+            if ($null -eq $ip.Value -or -not ($ip.Value -is [int] -or $ip.Value -is [long])) {
+                throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath identity '$($ip.Name)' has non-integer or malformed value."
+            }
+            $preState.Ident[$ip.Name] = [long]$ip.Value
+        }
+        if (-not $preState.Ident.Contains('Statuses')) {
+            throw "ABORT (FAIL CLOSED): Reloaded `$preStatePath missing required IDENT.Statuses value."
+        }
     }
     else {
         throw "ABORT: Stage C `$preState (and `$preStatePath) is unavailable. Cannot perform structured pre/post comparison."
@@ -2065,13 +2304,20 @@ Write-Host "Stage J PASS: Full structural verification (RmsSchemaVerifier.Verify
   - `$postLog` passes atomic staging, non-zero check, exact strict UTF-8 readback, atomic rename, and post-rename readback, and green `Stage J PASS` prints only after both layers and evidence persistence succeed.
 - **Abort condition:** Wrong repository root or invalid connection target, missing Stage C helper functions or `$preState`, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, non-zero `sqlcmd` exit code, unsupported SQL column type, malformed output, any metric/history/table/fingerprint/sequence/identity discrepancy, or any evidence-file write/readback failure. **Post-adoption log is not finalized; do not reopen writes; execute Section 2 Recovery Plan.**
 
-### Stage K — Run Application Smoke Tests (Strictly Read-Only vs. Write-Producing Auth Separation)
+### Stage K — Run Application Smoke Tests (External Isolation Re-Check & Read/Write Separation)
 
-Keep external user traffic in **maintenance mode** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), Stage K separates strictly read-only checks from authentication operations that write to SQL Server.
+Keep external user traffic **externally blocked** throughout Stage K. Based on inspection of the RMS backend source code (`Program.cs`, `BearerSessionHandler.cs`, `AuthController.cs`, `SessionService.cs`, `LoginAttemptGuard.cs`, `EmployeesController.cs`, `LeaveBalanceController.cs`, and `TransactionsController.cs`), `RMS-BACKEND` has **no built-in maintenance-mode middleware**; Stage K therefore enforces an external isolation re-check before host startup and separates strictly read-only checks from authentication operations that write to SQL Server.
+
+#### Mandatory Pre-Startup External Isolation Re-Check (Fail-Closed Gate)
+
+Before starting `RMS-BACKEND`:
+1. Confirm the external ingress-isolation control recorded in Stage A (`$ingressIsolationRecord`) is **still active**, blocking both public gateway ingress and direct network access to backend listener ports (`5190`/`7167` or custom port), permitting only the authorized operator source / local test path.
+2. Re-verify from an independent client/network path if any network/proxy change occurred since Stage A.
+3. **Abort and prohibit starting `RMS-BACKEND`** if external ingress isolation cannot be confirmed.
 
 #### Phase K.1 — Strictly Read-Only Smoke Tests (Zero Database Writes)
 
-1. **Application host startup:** Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping maintenance mode enabled, and confirm clean startup with zero EF Core or SQL Server exceptions.
+1. **Application host startup (only after external isolation re-check passes):** Start the backend normally (`dotnet run --project RMS-BACKEND`) while keeping external user traffic blocked, and confirm clean startup with zero EF Core or SQL Server exceptions.
 2. **Unauthenticated read-only endpoint check (Development):** Request `GET /swagger/v1/swagger.json` and confirm HTTP `200` (verifies HTTP pipeline without executing any database writes; `Program.cs` has no write-producing request-audit middleware).
 3. **Authenticated read-only endpoint checks (ONLY if a pre-existing approved test Bearer session token already exists):**
    - `BearerSessionHandler.HandleAuthenticateAsync` queries `dbo.AuthSessions` with `AsNoTracking()` and performs **zero database writes**.
@@ -2096,32 +2342,52 @@ If the change record authorizes a live authentication smoke test:
 3. Call `POST /api/auth/login` with the dedicated test account, optionally verify the read-only `GET` endpoints listed in Phase K.1 using the returned Bearer token, and then call `POST /api/auth/logout` to cleanly revoke the test session.
 4. **Do NOT execute ad-hoc/unplanned SQL `DELETE` cleanup** against `dbo.AuthSessions` or `dbo.LoginAttempts` to erase smoke-test rows. Record the Phase K.2 test account identifier, timestamps, and resulting `AuthSessions` / `LoginAttempts` write activity in the change record **separately** from the Stage C / Stage J pre/post data-preservation evidence.
 
-### Stage L — Exit Maintenance Mode & Archive Evidence
+### Stage L — Exit Maintenance Mode, Sign-Off & Archive Evidence
 
-1. Disable maintenance mode and reopen normal user/frontend access only after Stages J and K pass cleanly.
-2. Archive in the change record:
-   - Both verified backup paths (`$primaryBak` and `$secondaryBak`) and their SHA-256 hashes,
-   - The operator's explicit **physical storage independence attestation** (`$storageAttestation` and hardware/UNC topology verification notes),
-   - `$preLog`, `$preStatePath`, `$postLog`, and all command transcripts.
+Disable external ingress isolation and reopen normal public/frontend access **only after** Stages J and K pass cleanly and the auditable sign-off checklist below is completed and archived in the change record:
+
+| Sign-Off / Evidence Item | Required Value / Record |
+| --- | --- |
+| **Stage A / K External Ingress Isolation (`$ingressIsolationRecord`)** | Control name/type, target host/listener, allowed operator source, independent verification client/path, timestamp, PASS |
+| **Stage C Original Baseline** | `$preLog`, `$preStatePath` (`RMS-FP-v2`), capture UTC timestamp |
+| **Stage D Fresh Backup Pair & Manifest** | `$primaryBak`, `$secondaryBak`, SHA-256 (`$hPrimary` == `$hSecondary`), `$backupManifestPath`, Stage E dual `RESTORE VERIFYONLY` PASS |
+| **Physical Storage Independence Attestation** | `$storageAttestation` + operator hardware/UNC topology verification notes |
+| **Stage J Dual Verification** | Layer 1 (`--verify-converged-schema` exit `0` / `PASS`) + Layer 2 (`$postLog`, `RMS-FP-v2` 9 tables / 57 cols match) |
+| **Stage K.1 Read-Only Smoke Results** | Startup result, `GET /swagger/v1/swagger.json`, authenticated read-only `GET` results (if token existed), `dotnet test` / `npm test` status |
+| **Stage K.2 Write-Producing Auth Test** | Executed (`Yes` / `No`); if `Yes`: exact endpoints (`login`/`logout`), dedicated test account ID, UTC timestamps, log reference |
+| **Recovery / Rollback Status** | `Not Required` OR `Executed & Recovery Parity PASS` (`RMS_recovery_verification_<ts>.json` / `.txt`) |
+| **Operator Sign-Off** | Name: `________________`, Role: `________________`, UTC Timestamp: `________________` |
+| **Change Approver Sign-Off** | Name: `________________`, Role: `________________`, UTC Timestamp: `________________` |
+| **Public Traffic Reopen Authorization** | Explicit approver authorization recorded (`Authorized to remove external ingress isolation and reopen traffic: Yes / No`) |
 
 ---
 
 ## 2. Recovery Plan (Hardened Backup-Restore Rollback Procedure)
 
-Because both `20261125205907_InitialRmsSchema` and `20261126160943_ConvergeRmsSchema` are intentionally **non-reversible** (`Down()` throws `NotSupportedException`), rollback **must** use verified backup restoration.
+Because both `20261125205907_InitialRmsSchema` and `20261126160943_ConvergeRmsSchema` are intentionally **non-reversible** (`Down()` throws `NotSupportedException`), rollback **must** use verified backup restoration from the current change window's Stage D backup pair.
 
-> **PROHIBITED:** Never run `dotnet ef database update 0`, `EnsureCreated()`, or `EnsureDeleted()` against `RMS`.
+> **PROHIBITED:** Never run `dotnet ef database update 0`, `EnsureCreated()`, or `EnsureDeleted()` against `RMS`, and never restore an unverified, stale, or historical backup (including `RMS_pre_live_adoption_20261126_191403.bak`).
 
-### Handling Failures by Stage
+### Handling Failures by Stage (Complete Failure Matrix)
 
-- **Failure during Stages A–E (Pre-Adoption):** `RMS` has not been modified. Resolve the blocking condition (active sessions, storage/backup failure, unexpected schema state) and restart from Stage A.
-- **Failure during Stage F (Baseline Adoption):** `RmsSchemaVerifier.VerifyBaselineAsync` is read-only and `__EFMigrationsHistory` creation/insert executes in a single transaction. Confirm `OBJECT_ID(N'dbo.__EFMigrationsHistory', N'U') IS NULL`; no restore is needed unless external changes occurred.
-- **Failure during Stage H (Convergence Migration) or Stage J (Post-Adoption Verification):** Keep maintenance mode enabled and application writes stopped. Inspect the exact SQL error and `dbo.__EFMigrationsHistory`. Either fix a clean environmental issue and re-run idempotent `--apply-migrations` OR execute the hardened PowerShell restore procedure below to return cleanly to the exact Stage D pre-adoption state.
+| Failure Stage | DB Possibly Modified? | Maintenance Mode Remains Enabled? | Authoritative Backup Pair | Restore Required? | App Restart Permitted? | Evidence to Retain |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Stages A–E (Pre-Adoption)** | No | Yes | Fresh Stage D pair (if D–E reached) | No | Only if change window aborted cleanly without DB changes | Stage A–E logs, `$ingressIsolationRecord`, Stage C baseline (if run) |
+| **Stage F (Baseline Adoption)** | No (`VerifyBaselineAsync` is read-only; history create/insert is single-tx) | Yes | Fresh Stage D pair (`$backupManifestPath`) | No if `OBJECT_ID(N'dbo.__EFMigrationsHistory',N'U') IS NULL`; Yes if unexpected external change | Only after confirming unmodified or full rollback + Step 3 PASS | Stage C baseline, Stage D manifest, Stage F diagnostics |
+| **Stage G (Baseline History Verification)** | Yes (`__EFMigrationsHistory` may be inconsistent) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Yes (execute Step 2 + Step 3) | **NO** until Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, Stage F/G output |
+| **Stage H (Convergence Migration)** | Yes (partial DDL or applied migration) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Yes (or idempotent rerun only for clean env failure before DB corruption) | **NO** until Stage J PASS or Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, Stage H SQL error & `__EFMigrationsHistory` |
+| **Stage I (History & Idempotent No-Op Rerun)** | Yes (database already migrated; history or rerun anomaly) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Yes if history mutated/inconsistent or unexpected migration ran | **NO** until resolved + Stage J PASS or Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, Stage H/I full transcripts |
+| **Stage J (Structural / `RMS-FP-v2` Verification)** | Yes (migrated schema or data discrepancy) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Yes (execute Step 2 + Step 3) | **NO** until Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, Stage J failure diagnostics |
+| **Stage K.1 (Strictly Read-Only Smoke Failure)** | Yes (already migrated & verified in Stage J; **no new K.1 DB writes**) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Optional: fix app/config defect without DB rollback, OR execute Step 2 + Step 3 to return to Stage D pre-adoption state | **NO** until K.1 passes OR Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, `$postLog`, K.1 error logs |
+| **Stage K.2 (Write-Producing Auth Smoke Failure)** | **YES** (already migrated **AND** `POST /api/auth/login` or `logout` wrote to `dbo.AuthSessions` / `dbo.LoginAttempts`) | Yes | Fresh Stage D pair (`$backupManifestPath`) | Decision required: diagnose/fix forward, OR execute Step 2 + Step 3 (note: rollback reverts both migration AND Phase K.2 test writes back to Stage D pre-adoption state) | **NO** until resolved OR Step 3 Recovery Parity PASS | Stage C baseline, Stage D manifest, `$postLog`, Phase K.2 test-account/timestamp/write logs |
+| **Section 2 Step 2 / Step 3 (Rollback Restore or Parity Failure)** | Yes (possibly `RESTORING`, `SINGLE_USER`, `SUSPECT`, or parity mismatch) | Yes | Fresh Stage D pair (`$backupManifestPath` — retry with `$secondaryBak` if `RESTORING`; escalate to DBA if `SUSPECT`/`RECOVERY_PENDING`) | Yes (retry from `master` or DBA escalate) | **NO** — keep maintenance mode active | Stage C baseline (untouched), Stage D manifest, Step 2/Step 3 failure diagnostics |
+| **Section 2 Step 4 (App Restart Failure After Step 3 Recovery Parity PASS)** | Restored & **already verified** at Stage C parity | Yes | Fresh Stage D pair (already restored & verified) | **NO — do NOT trigger an unnecessary second database restore**; troubleshoot application/config/host issue only | **NO** until app startup & smoke checks pass | Original Stage C baseline, Stage D manifest, `RMS_recovery_verification_*.json`/`.txt`, app startup logs |
 
 ### Hardened PowerShell Recovery Procedure (Emergency Rollback Only)
 
 This procedure guarantees:
-- **Pre-restore abort gate:** If the recovery backup is missing, zero bytes, or fails `RESTORE VERIFYONLY WITH CHECKSUM` (including explicit `is valid` output verification), the script aborts **before** altering `RMS`.
+- **Mandatory Stage D backup identity & dual-copy hash enforcement (`Resolve-ApprovedStageDRestoreBackup`):** Before touching `RMS`, loads and strictly validates the current change window's persisted Stage D backup manifest (`$backupManifestPath`, supporting PowerShell session restarts), enforces exact filename pattern `RMS_live_adoption_<YYYYMMDD_HHMMSS>.bak`, explicitly rejects `RMS_pre_live_adoption_20261126_191403.bak` and any unlisted/renamed `.bak`, verifies both approved copies exist with distinct full paths and non-zero manifest sizes, recomputes SHA-256 on **both** the selected copy and the other approved copy against recorded Stage D hashes, verifies `COPY_ONLY`/`CHECKSUM` options and `StorageAttestation`, and rejects stale/malformed/mismatched manifests—with **no override** permitting arbitrary old backups. *(If catastrophic primary-disk failure destroyed `$primaryBak` so only `$secondaryBak` survives, escalate to a DBA under formal incident recovery rather than bypassing dual-copy verification.)*
+- **Pre-restore `RESTORE VERIFYONLY WITH CHECKSUM` abort gate:** Re-verifies the selected approved backup (including explicit `is valid` output) **before** altering `RMS`.
 - **Pre-restore `sys.databases` state inspection on `master`:** Inspects `state_desc` and `user_access_desc` **before** attempting `SET SINGLE_USER`:
   - `ONLINE|*`: enters `SINGLE_USER WITH ROLLBACK IMMEDIATE`, then executes `RESTORE DATABASE ... WITH REPLACE, RECOVERY, CHECKSUM`.
   - `RESTORING|*`: skips `SET SINGLE_USER` (which cannot succeed on a `RESTORING` database) and executes `RESTORE DATABASE ... WITH REPLACE, RECOVERY, CHECKSUM` directly.
@@ -2129,32 +2395,161 @@ This procedure guarantees:
 - **Unconditional `finally` database-state inspection on `master`:** Always inspects `sys.databases` for `[RMS]` from `master` (no flag gating), attempts `ALTER DATABASE [RMS] SET MULTI_USER` whenever `ONLINE|SINGLE_USER` or `ONLINE|RESTRICTED_USER`, and verifies final status.
 - **Terminating failure on post-restore / `MULTI_USER` errors:** If `RESTORE` succeeded but `SET MULTI_USER` fails, the final state query fails, or `[RMS]` does not end in `ONLINE|MULTI_USER`, the script raises an unmistakable terminating error, keeps maintenance mode active, and prohibits starting `RMS-BACKEND`.
 
-1. **Confirm maintenance mode is active** and run the Stage A process/port check to confirm zero `RMS-BACKEND` hosts or RMS workers are running.
-2. **Execute the hardened `try` / `catch` / `finally` restore script** (all commands connect to `master`; point `$BackupPath` to the verified fresh Stage D backup—`$primaryBak`, or `$secondaryBak` if primary media failed):
+1. **Confirm external maintenance isolation is active** and run the Stage A process/port check to confirm zero `RMS-BACKEND` hosts or RMS workers are running.
+2. **Execute the hardened `try` / `catch` / `finally` restore script** (all commands connect to `master`; point `$BackupManifestPath` to Stage D's persisted manifest `$backupManifestPath`, set `$ExpectedChangeWindowRunId` to Stage C's `$runTs`, and point `$BackupPath` to `$primaryBak` or `$secondaryBak`):
 
 ```powershell
 $ServerInstance = "(localdb)\MSSQLLocalDB"
 $DatabaseName   = "RMS"
-# Point to the verified fresh Stage D backup ($primaryBak) or independent off-project copy ($secondaryBak).
-# NEVER use the earlier Phase 3 test backup (RMS_pre_live_adoption_20261126_191403.bak) unless explicitly authorized after data-loss review.
-$BackupPath     = "<path-to-verified-fresh-RMS_live_adoption_backup.bak>"
 
-# 1. Pre-flight abort gate: verify backup file exists, is non-zero, and passes CHECKSUM BEFORE touching RMS
-if ([string]::IsNullOrWhiteSpace($BackupPath) -or $BackupPath -match '^<.*>$' -or -not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
-    throw "RECOVERY ABORTED: Recovery backup file not found or placeholder not replaced ('$BackupPath'). RMS was NOT modified."
+# REQUIRED: Current change window's Stage D manifest, change-window RunId ($runTs), and selected approved copy ($primaryBak or $secondaryBak).
+# On a restarted shell, explicitly set all three variables from the archived Stage C / Stage D records before running.
+if ([string]::IsNullOrWhiteSpace($BackupManifestPath) -and -not [string]::IsNullOrWhiteSpace($backupManifestPath)) {
+    $BackupManifestPath = $backupManifestPath
 }
-if ((Get-Item -LiteralPath $BackupPath).Length -le 0) {
-    throw "RECOVERY ABORTED: Recovery backup file '$BackupPath' is 0 bytes. RMS was NOT modified."
+if ([string]::IsNullOrWhiteSpace($ExpectedChangeWindowRunId) -and -not [string]::IsNullOrWhiteSpace($runTs)) {
+    $ExpectedChangeWindowRunId = $runTs
 }
-$sqlBackupPath = $BackupPath.Replace("'", "''")
+if ([string]::IsNullOrWhiteSpace($BackupPath)) {
+    $BackupPath = "<REQUIRED: exact approved $primaryBak or $secondaryBak from Stage D manifest>"
+}
 
-Write-Host "[1/5] Verifying backup integrity with CHECKSUM before touching [$DatabaseName]..."
+function Resolve-ApprovedStageDRestoreBackup {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$SelectedBackupPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedRunId
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedRunId) -or $ExpectedRunId -match '^<.*>$' -or $ExpectedRunId -notmatch '^\d{8}_\d{6}$') {
+        throw "RECOVERY ABORTED (FAIL CLOSED): ExpectedChangeWindowRunId ('$ExpectedRunId') is missing or invalid (expected YYYYMMDD_HHMMSS from Stage C). RMS was NOT modified."
+    }
+    if ([string]::IsNullOrWhiteSpace($ManifestPath) -or $ManifestPath -match '^<.*>$' -or -not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D backup manifest not found at '$ManifestPath'. Cannot prove backup identity. RMS was NOT modified."
+    }
+    if ([string]::IsNullOrWhiteSpace($SelectedBackupPath) -or $SelectedBackupPath -match '^<.*>$') {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Selected `$BackupPath placeholder not replaced ('$SelectedBackupPath'). RMS was NOT modified."
+    }
+    if (-not [System.IO.Path]::IsPathRooted($SelectedBackupPath)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Selected `$BackupPath ('$SelectedBackupPath') must be a fully qualified path. RMS was NOT modified."
+    }
+
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        $manifest = ([System.IO.File]::ReadAllText($ManifestPath, $utf8Strict)) | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Failed reading or deserializing Stage D backup manifest '$ManifestPath' ($($_.Exception.Message)). RMS was NOT modified."
+    }
+
+    if ($manifest.ManifestVersion -ne 'RMS-BAK-v1') {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest version '$($manifest.ManifestVersion)' is not 'RMS-BAK-v1'. RMS was NOT modified."
+    }
+    if ([string]$manifest.ChangeWindowRunId -ne $ExpectedRunId) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stale or mismatched Stage D manifest ChangeWindowRunId '$($manifest.ChangeWindowRunId)' (expected '$ExpectedRunId'). RMS was NOT modified."
+    }
+    if ([string]$manifest.ServerInstance -ine '(localdb)\MSSQLLocalDB' -or [string]$manifest.DatabaseName -cne 'RMS') {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest target ($($manifest.ServerInstance) / $($manifest.DatabaseName)) does not match (localdb)\MSSQLLocalDB / RMS. RMS was NOT modified."
+    }
+    $bakTsVal = [string]$manifest.BackupTimestamp
+    if ($bakTsVal -notmatch '^\d{8}_\d{6}$') {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest BackupTimestamp '$bakTsVal' is malformed. RMS was NOT modified."
+    }
+    $createdDt = [datetime]::MinValue
+    if (-not [datetime]::TryParse([string]$manifest.CreatedUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$createdDt)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest CreatedUtc '$($manifest.CreatedUtc)' is malformed. RMS was NOT modified."
+    }
+    $opts = @($manifest.BackupOptions)
+    if (-not ($opts -contains 'COPY_ONLY') -or -not ($opts -contains 'CHECKSUM')) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest BackupOptions must include both COPY_ONLY and CHECKSUM. RMS was NOT modified."
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$manifest.StorageAttestation)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest is missing required StorageAttestation. RMS was NOT modified."
+    }
+    if ($null -eq $manifest.PrimaryBackup -or $null -eq $manifest.SecondaryBackup) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest is missing PrimaryBackup or SecondaryBackup record. RMS was NOT modified."
+    }
+
+    $pRaw = [string]$manifest.PrimaryBackup.FullPath
+    $sRaw = [string]$manifest.SecondaryBackup.FullPath
+    if ([string]::IsNullOrWhiteSpace($pRaw) -or [string]::IsNullOrWhiteSpace($sRaw) -or
+        -not [System.IO.Path]::IsPathRooted($pRaw) -or -not [System.IO.Path]::IsPathRooted($sRaw)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest primary/secondary backup paths must be fully qualified. RMS was NOT modified."
+    }
+
+    $normPrimary   = [System.IO.Path]::GetFullPath($pRaw)
+    $normSecondary = [System.IO.Path]::GetFullPath($sRaw)
+    $normSelected  = [System.IO.Path]::GetFullPath($SelectedBackupPath)
+
+    if ($normPrimary.Equals($normSecondary, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest primary and secondary paths are identical ('$normPrimary'). RMS was NOT modified."
+    }
+
+    $historicalBannedName = 'RMS_pre_live_adoption_20261126_191403.bak'
+    $expectedFileName     = "RMS_live_adoption_$bakTsVal.bak"
+    $liveNameRegex        = '^RMS_live_adoption_\d{8}_\d{6}\.bak$'
+
+    foreach ($checkPath in @($normPrimary, $normSecondary, $normSelected)) {
+        $leaf = [System.IO.Path]::GetFileName($checkPath)
+        if ($leaf -ieq $historicalBannedName) {
+            throw "RECOVERY ABORTED (FAIL CLOSED): Historical Phase 3 test backup '$historicalBannedName' is strictly prohibited for live recovery. RMS was NOT modified."
+        }
+        if ($leaf -notmatch $liveNameRegex -or -not $leaf.Equals($expectedFileName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "RECOVERY ABORTED (FAIL CLOSED): Backup filename '$leaf' does not match approved Stage D filename '$expectedFileName'. RMS was NOT modified."
+        }
+    }
+
+    $isPrimary   = $normSelected.Equals($normPrimary, [System.StringComparison]::OrdinalIgnoreCase)
+    $isSecondary = $normSelected.Equals($normSecondary, [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $isPrimary -and -not $isSecondary) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Selected backup '$normSelected' is not in the approved Stage D backup pair ('$normPrimary', '$normSecondary'). RMS was NOT modified."
+    }
+
+    $recHashPrimary   = ([string]$manifest.PrimaryBackup.Sha256).ToUpperInvariant()
+    $recHashSecondary = ([string]$manifest.SecondaryBackup.Sha256).ToUpperInvariant()
+    if ($recHashPrimary -notmatch '^[0-9A-F]{64}$' -or $recHashSecondary -notmatch '^[0-9A-F]{64}$' -or $recHashPrimary -ne $recHashSecondary) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Stage D manifest recorded SHA-256 hashes are invalid or mismatched (primary='$recHashPrimary', secondary='$recHashSecondary'). RMS was NOT modified."
+    }
+
+    foreach ($entry in @(
+        @{ Label = 'PrimaryBackup';   Path = $normPrimary;   ExpectedLen = [int64]$manifest.PrimaryBackup.LengthBytes;   ExpectedHash = $recHashPrimary },
+        @{ Label = 'SecondaryBackup'; Path = $normSecondary; ExpectedLen = [int64]$manifest.SecondaryBackup.LengthBytes; ExpectedHash = $recHashSecondary }
+    )) {
+        if (-not (Test-Path -LiteralPath $entry.Path -PathType Leaf)) {
+            throw "RECOVERY ABORTED (FAIL CLOSED): Approved $($entry.Label) file is missing at '$($entry.Path)'. RMS was NOT modified."
+        }
+        $item = Get-Item -LiteralPath $entry.Path -ErrorAction Stop
+        if ($item.Length -le 0 -or $entry.ExpectedLen -le 0 -or $item.Length -ne $entry.ExpectedLen) {
+            throw "RECOVERY ABORTED (FAIL CLOSED): Approved $($entry.Label) size mismatch at '$($entry.Path)' (actual=$($item.Length), manifest=$($entry.ExpectedLen)). RMS was NOT modified."
+        }
+        $liveHash = (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+        if ($liveHash -ne $entry.ExpectedHash) {
+            throw "RECOVERY ABORTED (FAIL CLOSED): Live SHA-256 mismatch on $($entry.Label) '$($entry.Path)' (actual=$liveHash, manifest=$($entry.ExpectedHash)). RMS was NOT modified."
+        }
+    }
+
+    return [PSCustomObject]@{
+        SelectedPath       = $normSelected
+        SelectedRole       = if ($isPrimary) { 'Primary' } else { 'Secondary' }
+        OtherApprovedPath  = if ($isPrimary) { $normSecondary } else { $normPrimary }
+        VerifiedSha256     = $recHashPrimary
+        ChangeWindowRunId  = $ExpectedRunId
+        BackupTimestamp    = $bakTsVal
+        StorageAttestation = [string]$manifest.StorageAttestation
+    }
+}
+
+# 1. Pre-flight abort gate: enforce Stage D backup identity, dual-copy SHA-256 integrity, and RESTORE VERIFYONLY WITH CHECKSUM BEFORE touching RMS
+$approvedBackup = Resolve-ApprovedStageDRestoreBackup -ManifestPath $BackupManifestPath -SelectedBackupPath $BackupPath -ExpectedRunId $ExpectedChangeWindowRunId
+$BackupPath     = $approvedBackup.SelectedPath
+$sqlBackupPath  = $BackupPath.Replace("'", "''")
+Write-Host "[1/5] Approved Stage D $($approvedBackup.SelectedRole) backup identity & dual-copy SHA-256 verified ($($approvedBackup.VerifiedSha256)). Running RESTORE VERIFYONLY WITH CHECKSUM..."
 $verifyOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$sqlBackupPath' WITH CHECKSUM;" 2>&1
 $verifyExit = $LASTEXITCODE
 $verifyOut | ForEach-Object { Write-Host $_ }
 if ($verifyExit -ne 0) {
     Write-Error "RECOVERY ABORTED: RESTORE VERIFYONLY WITH CHECKSUM failed (exit code $verifyExit). [$DatabaseName] was NOT altered."
-    throw "Backup verification failed. Retry using the second independent off-project backup copy."
+    throw "Backup verification failed. Retry using the second independent off-project backup copy ($($approvedBackup.OtherApprovedPath))."
 }
 $verifyText = ($verifyOut | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
 if ($verifyText -notmatch '(?i)is valid') {
@@ -2323,6 +2718,168 @@ finally {
     # If try succeeded (no prior exception being propagated), convert any finally/MULTI_USER/final-state failure into a terminating error
     if ($restoreSucceeded -and $null -ne $finallyFailureReason) {
         throw "RECOVERY FAILED (POST-RESTORE VERIFICATION / MULTI_USER ERROR): $finallyFailureReason Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+    }
+}
+```
+
+#### Step 2b — Relocation Restore Fallback (`RESTORE FILELISTONLY` + `WITH MOVE`, ONLY When Original MDF/LDF Paths Are Unavailable)
+
+Use this fallback **only** if Step 2's in-place restore cannot write to the original LocalDB data/log file path (e.g., original directory/volume failure). **Never manually delete or overwrite existing database files.** This fallback enforces the exact same Stage D backup identity/hash gate (`Resolve-ApprovedStageDRestoreBackup`), discovers **every** logical data and log file via `RESTORE FILELISTONLY` (never assuming only one MDF and one LDF), verifies the operator-approved destination directory exists and is writable, checks `sys.master_files` across **all** databases on the instance to prevent file-path collisions with any attached database, builds explicit `MOVE` clauses for every logical file, and preserves identical `ONLINE`/`RESTORING` and `finally` `MULTI_USER` fail-closed behavior:
+
+```powershell
+$ServerInstance = "(localdb)\MSSQLLocalDB"
+$DatabaseName   = "RMS"
+# Operator-configured relocation directory (must exist, be writable by the LocalDB/interactive Windows user, and not collide with attached DB files)
+$RelocationDir  = "<REQUIRED_OPERATOR_APPROVED_RELOCATION_DIR>"
+
+if ([string]::IsNullOrWhiteSpace($RelocationDir) -or $RelocationDir -match '^<.*>$' -or -not (Test-Path -LiteralPath $RelocationDir -PathType Container)) {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Configure `$RelocationDir with an existing, operator-approved directory before running relocation restore. RMS was NOT modified."
+}
+$normRelocDir = [System.IO.Path]::GetFullPath($RelocationDir).TrimEnd('\')
+
+# Verify write access to $RelocationDir without touching any database files
+$writeProbe = Join-Path $normRelocDir ("rms_reloc_probe_" + [guid]::NewGuid().ToString('N') + ".tmp")
+try {
+    [System.IO.File]::WriteAllText($writeProbe, "probe", (New-Object System.Text.UTF8Encoding($false, $true)))
+    Remove-Item -LiteralPath $writeProbe -Force -ErrorAction Stop
+}
+catch {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Relocation directory '$normRelocDir' is not writable ($($_.Exception.Message)). RMS was NOT modified."
+}
+
+# 1. Enforce exact Stage D backup identity & dual-copy SHA-256 check (reuses Resolve-ApprovedStageDRestoreBackup from Step 2)
+if ($null -eq (Get-Command -Name 'Resolve-ApprovedStageDRestoreBackup' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "RECOVERY ABORTED (FAIL CLOSED): Resolve-ApprovedStageDRestoreBackup is not loaded. Load Step 2 helper definitions first."
+}
+$approvedBackup = Resolve-ApprovedStageDRestoreBackup -ManifestPath $BackupManifestPath -SelectedBackupPath $BackupPath -ExpectedRunId $ExpectedChangeWindowRunId
+$BackupPath     = $approvedBackup.SelectedPath
+$sqlBackupPath  = $BackupPath.Replace("'", "''")
+
+# 2. Re-verify backup integrity with CHECKSUM before inspecting or altering anything
+$verOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE VERIFYONLY FROM DISK = N'$sqlBackupPath' WITH CHECKSUM;" 2>&1
+$verExit = $LASTEXITCODE
+$verOut | ForEach-Object { Write-Host $_ }
+if ($verExit -ne 0 -or (($verOut | ForEach-Object { $_.ToString() }) -join "`n") -notmatch '(?i)is valid') {
+    throw "RECOVERY ABORTED (FAIL CLOSED): RESTORE VERIFYONLY WITH CHECKSUM failed for '$BackupPath' (exit code $verExit). RMS was NOT altered."
+}
+
+# 3. Discover EVERY logical file in the backup via RESTORE FILELISTONLY (do not assume only 1 MDF + 1 LDF)
+$logicalFiles = @()
+$flConn = New-Object System.Data.SqlClient.SqlConnection("Server=$ServerInstance;Database=master;Integrated Security=True;Pooling=false;")
+try {
+    $flConn.Open()
+    $flCmd = $flConn.CreateCommand()
+    try {
+        $flCmd.CommandText = "RESTORE FILELISTONLY FROM DISK = N'$sqlBackupPath';"
+        $flReader = $flCmd.ExecuteReader()
+        try {
+            while ($flReader.Read()) {
+                $logicalFiles += [PSCustomObject]@{
+                    LogicalName  = [string]$flReader['LogicalName']
+                    PhysicalName = [string]$flReader['PhysicalName']
+                    Type         = [string]$flReader['Type']
+                    FileId       = [int64]$flReader['FileId']
+                }
+            }
+        }
+        finally { $flReader.Dispose() }
+    }
+    finally { $flCmd.Dispose() }
+}
+finally {
+    if ($flConn.State -ne 'Closed') { $flConn.Close() }
+    $flConn.Dispose()
+}
+
+if ($logicalFiles.Count -eq 0 -or -not ($logicalFiles | Where-Object { $_.Type -ieq 'D' }) -or -not ($logicalFiles | Where-Object { $_.Type -ieq 'L' })) {
+    throw "RECOVERY ABORTED (FAIL CLOSED): RESTORE FILELISTONLY did not return required data (D) and log (L) files."
+}
+
+# 4. Query sys.master_files across ALL databases on master to reject ANY path collision with attached databases
+$attachedOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM sys.master_files;" 2>&1
+$attachedExit = $LASTEXITCODE
+if ($attachedExit -ne 0) {
+    $attachedOut | ForEach-Object { Write-Host $_ }
+    throw "RECOVERY ABORTED (FAIL CLOSED): Failed querying sys.master_files for collision check (exit code $attachedExit)."
+}
+$attachedPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($ap in @($attachedOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' })) {
+    [void]$attachedPaths.Add([System.IO.Path]::GetFullPath(($ap -replace '^\\\\\?\\(?=[A-Za-z]:\\)', '')))
+}
+
+$relocTs     = Get-Date -Format 'yyyyMMdd_HHmmss'
+$moveClauses = @()
+$plannedSet  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($lf in ($logicalFiles | Sort-Object FileId)) {
+    $origExt = [System.IO.Path]::GetExtension($lf.PhysicalName)
+    if ([string]::IsNullOrWhiteSpace($origExt)) {
+        $origExt = if ($lf.Type -ieq 'L') { '.ldf' } elseif ($lf.FileId -eq 1) { '.mdf' } else { '.ndf' }
+    }
+    $safeLogical = ($lf.LogicalName -replace '[^A-Za-z0-9_.-]', '_')
+    $targetFile  = [System.IO.Path]::GetFullPath((Join-Path $normRelocDir "${safeLogical}_reloc_${relocTs}_f$($lf.FileId)$origExt"))
+    if (-not $plannedSet.Add($targetFile)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Duplicate planned relocation path '$targetFile'."
+    }
+    if ($attachedPaths.Contains($targetFile) -or (Test-Path -LiteralPath $targetFile)) {
+        throw "RECOVERY ABORTED (FAIL CLOSED): Planned relocation file '$targetFile' already exists or collides with an attached database file in sys.master_files."
+    }
+    $sqlLogName = $lf.LogicalName.Replace("'", "''")
+    $sqlTgtPath = $targetFile.Replace("'", "''")
+    $moveClauses += "MOVE N'$sqlLogName' TO N'$sqlTgtPath'"
+}
+$moveSql = $moveClauses -join ", "
+Write-Host "Planned WITH MOVE clauses: $moveSql"
+
+# 5. Inspect pre-restore state on master, execute relocated RESTORE WITH MOVE, and enforce unconditional finally MULTI_USER verification
+$preStateOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+$preStateExit = $LASTEXITCODE
+if ($preStateExit -ne 0) {
+    $preStateOut | ForEach-Object { Write-Host $_ }
+    throw "RECOVERY ABORTED (FAIL CLOSED): Failed to query pre-restore sys.databases state (exit code $preStateExit)."
+}
+$preDbState = ($preStateOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+if ($preDbState -notmatch '^(ONLINE|RESTORING)\|') {
+    throw "RECOVERY ABORTED (FAIL CLOSED): [$DatabaseName] is in state '$preDbState' (neither ONLINE nor RESTORING). Keep maintenance mode ENABLED and escalate to DBA."
+}
+
+$relocRestoreOk   = $false
+$relocFinallyFail = $null
+try {
+    if ($preDbState -like "ONLINE|*") {
+        $suOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;" 2>&1
+        $suExit = $LASTEXITCODE
+        if ($suExit -ne 0) { $suOut | ForEach-Object { Write-Host $_ }; throw "Failed setting SINGLE_USER (exit code $suExit)." }
+    }
+    $restOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "RESTORE DATABASE [$DatabaseName] FROM DISK = N'$sqlBackupPath' WITH REPLACE, RECOVERY, CHECKSUM, STATS = 10, $moveSql;" 2>&1
+    $restExit = $LASTEXITCODE
+    $restOut | ForEach-Object { Write-Host $_ }
+    if ($restExit -ne 0) { throw "Relocated RESTORE DATABASE failed (exit code $restExit)." }
+    $relocRestoreOk = $true
+}
+finally {
+    $stOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $stExit = $LASTEXITCODE
+    if ($stExit -ne 0) {
+        $relocFinallyFail = "Failed querying [$DatabaseName] state in finally (exit code $stExit)."
+    }
+    else {
+        $obs = ($stOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+        if ($obs -in @('ONLINE|SINGLE_USER', 'ONLINE|RESTRICTED_USER')) {
+            $muOut  = sqlcmd -S $ServerInstance -d master -E -b -Q "ALTER DATABASE [$DatabaseName] SET MULTI_USER;" 2>&1
+            $muExit = $LASTEXITCODE
+            if ($muExit -ne 0) { $muOut | ForEach-Object { Write-Host $_ }; $relocFinallyFail = "Failed returning [$DatabaseName] to MULTI_USER (exit code $muExit)." }
+        }
+    }
+    $finOut  = sqlcmd -S $ServerInstance -d master -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT state_desc + '|' + user_access_desc + '|' + CAST(is_read_only AS nvarchar(1)) FROM sys.databases WHERE name = N'$DatabaseName';" 2>&1
+    $finExit = $LASTEXITCODE
+    $finOut | ForEach-Object { Write-Host $_ }
+    $finState = ($finOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' } | Select-Object -First 1)
+    if ($finExit -ne 0 -or $finState -ne 'ONLINE|MULTI_USER|0') {
+        if ($null -eq $relocFinallyFail) { $relocFinallyFail = "Final relocated database state is '$finState' (exit $finExit; expected ONLINE|MULTI_USER|0)." }
+        Write-Error "[finally] CRITICAL: $relocFinallyFail Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
+    }
+    if ($relocRestoreOk -and $null -ne $relocFinallyFail) {
+        throw "RELOCATION RECOVERY FAILED: $relocFinallyFail Keep maintenance mode ENABLED and do NOT start RMS-BACKEND."
     }
 }
 ```
