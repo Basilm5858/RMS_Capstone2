@@ -2161,13 +2161,13 @@ Write-Host "Stage I PASS: Both migration rows verified and idempotent no-op re-r
 Stage J enforces **two mandatory, complementary verification layers** while maintenance mode remains active. Both layers must succeed before `$postLog` is written, Stage J reports PASS, or Stage K begins:
 
 1. **Full structural verification (`RmsSchemaVerifier.VerifyConvergedAsync` via `--verify-converged-schema`):**
-   - Command: `dotnet run --project RMS-BACKEND -- --verify-converged-schema`
+   - Command: `dotnet run --project RMS-BACKEND --no-launch-profile -- --verify-converged-schema`
    - **Strictly read-only:** Dispatched before migration, adoption, seeding, and HTTP startup paths in `Program.cs`. Executes only `RmsSchemaVerifier.VerifyConvergedAsync` (21 read-only `SELECT` queries covering all 9 tables, 57 columns, 9 PKs, 12 FKs, 13 check constraints, 3 defaults, 0 computed columns, 2 sequences, 5 trigger bodies, 18 lookup seed rows, `Employees(Code)` uniqueness, the 8 converged indexes, and unknown-object rejection). It **does not** repair, adopt, migrate, seed, or start the HTTP server.
    - **Exit code contract:**
      - `0`: Zero structural verification errors (`VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).` on stdout).
      - `1`: Structural verification errors (`VERIFY_CONVERGED_SCHEMA FAIL: ...` on stderr) or database connection/verification error (`VERIFY_CONVERGED_SCHEMA ERROR: ...` on stderr).
      - `2`: Invalid or contradictory CLI arguments (`VERIFY_CONVERGED_SCHEMA FAILED: ...` on stderr; mutually exclusive with `--apply-migrations`, `--adopt-existing-baseline`, `--allow-disposable-database`, `--provision-initial-hr`, `--seed-demo-data`, or any extra argument).
-   - **Explicit target configuration required:** Because `--verify-converged-schema` verifies whichever database `ConnectionStrings:DefaultConnection` resolves to, Stage J explicitly configures and validates `ConnectionStrings__DefaultConnection` for `(localdb)\MSSQLLocalDB`, `Database=RMS`, Windows Integrated Security (`Trusted_Connection=True`), and aborts if the target points to any disposable `RMS_EF_Test_*` or non-`RMS` database.
+   - **Explicit effective Development target validation (`--no-launch-profile`):** Because `--verify-converged-schema` verifies whichever database `ConnectionStrings:DefaultConnection` resolves to, Stage J reuses Stage F's `Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage J'` (passing `--no-launch-profile` so no implicit launch profile is inherited), rejects conflicting `ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT` or conflicting connection-string providers (`ConnectionStrings__DefaultConnection`, `SQLCONNSTR_DefaultConnection`, and other .NET aliases) without silently clearing environment overrides or printing secrets, and confirms the effective Development target resolves to `(localdb)\MSSQLLocalDB`, `Database=RMS`, Windows Integrated Security (rejecting any disposable `RMS_EF_Test_*` or non-`RMS` database).
 2. **SQL-level data preservation & `RMS-FP-v2` lossless SHA-256 fingerprint verification:**
    - Captures the structured post-adoption SQL snapshot and computes streaming `RMS-FP-v2` lossless SHA-256 table fingerprints using the exact same `Get-RmsAllTableFingerprints` implementation defined in Stage C. (Never compare against superseded `RMS-FP-v1` baselines.)
    - Programmatically asserts `ONLINE`, `MULTI_USER`, exact 2 `__EFMigrationsHistory` rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`, and exact match against Stage C (`$preState`) across all 9 table row counts, `RMS-FP-v2` SHA-256 data fingerprints, column counts (57 total), schema fingerprints, both sequence `current_value`s, and `Statuses` identity.
@@ -2183,6 +2183,9 @@ if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Func
     $script:RmsFingerprintVersion -ne 'RMS-FP-v2' -or
     $null -eq $script:RmsExpectedTableColumns) {
     throw "ABORT (FAIL CLOSED): Stage C RMS-FP-v2 fingerprinting and evidence-persistence functions are not loaded in this session. Execute Stage C in this same PowerShell session before Stage J."
+}
+if ($null -eq (Get-Command -Name 'Assert-RmsMigrationWorkingDirAndTarget' -CommandType Function -ErrorAction SilentlyContinue)) {
+    throw "ABORT (FAIL CLOSED): Stage F Assert-RmsMigrationWorkingDirAndTarget helper is not loaded in this session. Execute Stage F in this same PowerShell session before Stage J."
 }
 if ($null -eq $preState) {
     if (-not [string]::IsNullOrWhiteSpace($preStatePath) -and (Test-Path -LiteralPath $preStatePath -PathType Leaf)) {
@@ -2342,37 +2345,20 @@ if (-not (Test-Path -LiteralPath $outputsDir -PathType Container)) {
 }
 $postLog = Join-Path $outputsDir "RMS_post_adoption_state_$runTs.txt"
 
-# Explicitly configure and validate the target DefaultConnection (never rely silently on ambient environment variables)
-$targetVerifyCs = "Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;Connect Timeout=30"
-$csb = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($targetVerifyCs)
-if (-not $csb.DataSource.Equals('(localdb)\MSSQLLocalDB', [System.StringComparison]::OrdinalIgnoreCase) -or
-    -not $csb.InitialCatalog.Equals('RMS', [System.StringComparison]::Ordinal) -or
-    $csb.InitialCatalog.StartsWith('RMS_EF_Test_', [System.StringComparison]::OrdinalIgnoreCase) -or
-    -not $csb.IntegratedSecurity -or
-    -not [string]::IsNullOrWhiteSpace($csb.UserID) -or
-    -not [string]::IsNullOrWhiteSpace($csb.Password)) {
-    throw "ABORT (FAIL CLOSED): Verification connection target must be (localdb)\MSSQLLocalDB, Database=RMS, Windows Integrated Security."
+# Validate environment and actual effective Development connection target without silently clearing or printing overrides
+if (-not [string]::IsNullOrWhiteSpace($env:ASPNETCORE_ENVIRONMENT) -and -not $env:ASPNETCORE_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing ASPNETCORE_ENVIRONMENT='$($env:ASPNETCORE_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
 }
+if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ENVIRONMENT) -and -not $env:DOTNET_ENVIRONMENT.Equals('Development', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "ABORT (FAIL CLOSED): Pre-existing DOTNET_ENVIRONMENT='$($env:DOTNET_ENVIRONMENT)' conflicts with required 'Development'. Resolve explicitly; do not continue."
+}
+$env:ASPNETCORE_ENVIRONMENT = 'Development'
+Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage J'
 
-# 2. Execute mandatory read-only structural verifier (RmsSchemaVerifier.VerifyConvergedAsync)
-Write-Host "Running read-only structural verifier against $($csb.DataSource) / Database=$($csb.InitialCatalog) (Integrated Security)..."
-$priorEnvDefaultConn = $env:ConnectionStrings__DefaultConnection
-$structOut  = $null
-$structExit = -1
-try {
-    $env:ASPNETCORE_ENVIRONMENT               = 'Development'
-    $env:ConnectionStrings__DefaultConnection = $targetVerifyCs
-    $structOut  = dotnet run --project RMS-BACKEND -- --verify-converged-schema 2>&1
-    $structExit = $LASTEXITCODE
-}
-finally {
-    if ($null -eq $priorEnvDefaultConn) {
-        Remove-Item Env:\ConnectionStrings__DefaultConnection -ErrorAction SilentlyContinue
-    }
-    else {
-        $env:ConnectionStrings__DefaultConnection = $priorEnvDefaultConn
-    }
-}
+# 2. Execute mandatory read-only structural verifier (RmsSchemaVerifier.VerifyConvergedAsync) with explicit --no-launch-profile
+Write-Host "Running read-only structural verifier (--no-launch-profile) against validated Development target (localdb)\MSSQLLocalDB / Database=RMS (Integrated Security)..."
+$structOut  = dotnet run --project RMS-BACKEND --no-launch-profile -- --verify-converged-schema 2>&1
+$structExit = $LASTEXITCODE
 
 $structOut | ForEach-Object { Write-Host $_ }
 if ($structExit -ne 0) {
@@ -2557,7 +2543,7 @@ $postTableLines = foreach ($tbl in $script:RmsExpectedTableColumns.Keys) {
     "TABLE|$tbl|$($t.RowCount)|$($t.FormatVersion)|$($t.ColumnCount)|$($t.Sha256)|$($t.SchemaSha256)"
 }
 $postText = (@(
-    "STRUCTURAL_VERIFIER|TARGET=$($csb.DataSource)/$($csb.InitialCatalog)|EXIT=$structExit|RESULT=VERIFY_CONVERGED_SCHEMA PASS",
+    "STRUCTURAL_VERIFIER|TARGET=(localdb)\MSSQLLocalDB/RMS|EXIT=$structExit|RESULT=VERIFY_CONVERGED_SCHEMA PASS",
     "FP_VERSION|$($script:RmsFingerprintVersion)"
 ) + $postLines + $postTableLines) -join [Environment]::NewLine
 
@@ -2570,7 +2556,7 @@ Write-Host "Stage J PASS: Full structural verification (RmsSchemaVerifier.Verify
 ```
 
 - **Expected output:**
-  - Read-only structural verifier (`dotnet run --project RMS-BACKEND -- --verify-converged-schema` against `(localdb)\MSSQLLocalDB` / `Database=RMS`) exits `0` and emits `VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).`
+  - Read-only structural verifier (`dotnet run --project RMS-BACKEND --no-launch-profile -- --verify-converged-schema` against validated `(localdb)\MSSQLLocalDB` / `Database=RMS`) exits `0` and emits `VERIFY_CONVERGED_SCHEMA PASS: Converged RMS schema verified (0 structural errors).`
   - Every SQL and `RMS-FP-v2` programmatic assertion passes (`ONLINE`, `MULTI_USER`, exact 2 history rows, `UserTables = 10`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 2`; all 9 table row counts, `RMS-FP-v2` SHA-256 data fingerprints, 57 column counts, and schema fingerprints match Stage C; both sequences and `Statuses` identity match Stage C).
   - `$postLog` passes atomic staging, non-zero check, exact strict UTF-8 readback, atomic rename, and post-rename readback, and green `Stage J PASS` prints only after both layers and evidence persistence succeed.
 - **Abort condition:** Wrong repository root or invalid connection target, missing Stage C helper functions or `$preState`, non-zero exit code from `--verify-converged-schema` (`1` structural/connection error, `2` invalid/contradictory arguments), missing `VERIFY_CONVERGED_SCHEMA PASS`, non-zero `sqlcmd` exit code, unsupported SQL column type, malformed output, any metric/history/table/fingerprint/sequence/identity discrepancy, or any evidence-file write/readback failure. **Post-adoption log is not finalized; do not reopen writes; execute Section 2 Recovery Plan.**
@@ -2678,7 +2664,7 @@ Disable external ingress isolation and reopen normal public/frontend access **on
 | **Stage C Original Baseline** | `$preLog`, `$preStatePath` (`RMS-FP-v2`), capture UTC timestamp |
 | **Stage D Fresh Backup Pair & Manifest** | `$primaryBak`, `$secondaryBak`, SHA-256 (`$hPrimary` == `$hSecondary`), `$backupManifestPath`, Stage E dual `RESTORE VERIFYONLY` PASS |
 | **Physical Storage Independence Attestation** | `$storageAttestation` + operator hardware/UNC topology verification notes |
-| **Stage J Dual Verification** | Layer 1 (`--verify-converged-schema` exit `0` / `PASS`) + Layer 2 (`$postLog`, `RMS-FP-v2` 9 tables / 57 cols match) |
+| **Stage J Dual Verification** | Layer 1 (`--verify-converged-schema` exit `0` / `PASS`) + Layer 2 (`$postLog`, `RMS-FP-v2` 9 tables / 57 cols match) — OR `N/A — Rolled Back` when reopening after Section 2 Recovery Step 3 Parity PASS |
 | **Stage K.1 Read-Only Smoke Results** | Startup result, `GET /swagger/v1/swagger.json`, authenticated read-only `GET` results (if token existed), `dotnet test` / `npm test` status |
 | **Stage K.2 Write-Producing Auth Test** | Executed (`Yes` / `No`); if `Yes`: exact endpoints (`login`/`logout`), dedicated test account ID, UTC timestamps, log reference |
 | **Recovery / Rollback Status** | `Not Required` OR `Executed & Recovery Parity PASS` (`RMS_recovery_verification_<ts>.json` / `.txt`) |
@@ -3326,18 +3312,28 @@ if ($null -eq (Get-Command -Name 'Get-RmsAllTableFingerprints' -CommandType Func
     $utf8StrictLoad = New-Object System.Text.UTF8Encoding($false, $true)
     $rbContent      = [System.IO.File]::ReadAllText($runbookFile, $utf8StrictLoad)
     $rbBlocks       = [regex]::Matches($rbContent, '(?ms)^```powershell\r?\n(.*?)\r?\n```')
-    $stageCHelpers  = $null
+    $matchedBlocks  = @()
     foreach ($blk in $rbBlocks) {
         $bText = $blk.Groups[1].Value
-        if ($bText -match '\$script:RmsFingerprintVersion\s*=\s*''RMS-FP-v2''' -and $bText -match 'function Save-VerifiedEvidenceFile') {
-            $sIdx = $bText.IndexOf('$script:RmsFingerprintVersion')
-            $eIdx = $bText.IndexOf('$runTs        = Get-Date')
-            if ($sIdx -ge 0 -and $eIdx -gt $sIdx) {
-                $stageCHelpers = $bText.Substring($sIdx, $eIdx - $sIdx)
-                break
-            }
+        if ($bText -match '(?m)^\$script:RmsFingerprintVersion\s*=\s*''RMS-FP-v2''\s*$' -and $bText -match '(?m)^function\s+Save-VerifiedEvidenceFile\b') {
+            $matchedBlocks += $bText
         }
     }
+    if ($matchedBlocks.Count -ne 1) {
+        throw "ABORT (FAIL CLOSED): Expected exactly 1 Stage C RMS-FP-v2 helper block in '$runbookFile', found $($matchedBlocks.Count)."
+    }
+    $stageCBlockText = $matchedBlocks[0]
+    $startMatches    = [regex]::Matches($stageCBlockText, '(?m)^\$script:RmsFingerprintVersion\s*=\s*''RMS-FP-v2''\s*$')
+    $endMatches      = [regex]::Matches($stageCBlockText, '(?m)^\$runTs\s*=\s*Get-Date\b')
+    if ($startMatches.Count -ne 1 -or $endMatches.Count -ne 1) {
+        throw "ABORT (FAIL CLOSED): Expected exactly 1 Stage C helper start marker (found $($startMatches.Count)) and 1 `$runTs = Get-Date end marker (found $($endMatches.Count)) in '$runbookFile'."
+    }
+    $sIdx = $startMatches[0].Index
+    $eIdx = $endMatches[0].Index
+    if ($eIdx -le $sIdx) {
+        throw "ABORT (FAIL CLOSED): Stage C helper slice markers are out of order (start=$sIdx, end=$eIdx) in '$runbookFile'."
+    }
+    $stageCHelpers = $stageCBlockText.Substring($sIdx, $eIdx - $sIdx)
     if ([string]::IsNullOrWhiteSpace($stageCHelpers)) {
         throw "ABORT (FAIL CLOSED): Failed to isolate Stage C RMS-FP-v2 helper definitions from '$runbookFile'."
     }
@@ -3455,8 +3451,8 @@ foreach ($prop in $origTableProps) {
     }
     $expCols = $script:RmsExpectedTableColumns[$tName]
     if ($null -eq $tVal -or
-        $null -eq $tVal.RowCount -or [int64]$tVal.RowCount -lt 0 -or
-        $null -eq $tVal.ColumnCount -or [int]$tVal.ColumnCount -ne $expCols -or
+        $null -eq $tVal.RowCount -or -not ($tVal.RowCount -is [int] -or $tVal.RowCount -is [long]) -or [int64]$tVal.RowCount -lt 0 -or
+        $null -eq $tVal.ColumnCount -or -not ($tVal.ColumnCount -is [int] -or $tVal.ColumnCount -is [long]) -or [int]$tVal.ColumnCount -ne $expCols -or
         [string]$tVal.FormatVersion -ne 'RMS-FP-v2' -or
         [string]$tVal.Sha256 -notmatch '^[0-9a-f]{64}$' -or
         [string]$tVal.SchemaSha256 -notmatch '^[0-9a-f]{64}$') {
@@ -3477,6 +3473,9 @@ if ($origTotalCols -ne 57) {
 
 $origSeqProps = @($origJson.Sequences.PSObject.Properties)
 foreach ($sp in $origSeqProps) {
+    if ($null -eq $sp.Value -or -not ($sp.Value -is [int] -or $sp.Value -is [long])) {
+        throw "ABORT (FAIL CLOSED): Original baseline sequence '$($sp.Name)' has non-integer or malformed value."
+    }
     $origParsed.Sequences[$sp.Name] = [long]$sp.Value
 }
 foreach ($reqSeq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
@@ -3487,7 +3486,12 @@ foreach ($reqSeq in @('RMS_EmployeeIdSequence', 'RMS_TransactionIdSequence')) {
 if ($origParsed.Sequences.Count -ne 2) {
     throw "ABORT (FAIL CLOSED): Original baseline sequence count ($($origParsed.Sequences.Count)) does not match expected 2."
 }
-$origJson.Ident.PSObject.Properties | ForEach-Object { $origParsed.Ident[$_.Name] = [long]$_.Value }
+foreach ($ip in @($origJson.Ident.PSObject.Properties)) {
+    if ($null -eq $ip.Value -or -not ($ip.Value -is [int] -or $ip.Value -is [long])) {
+        throw "ABORT (FAIL CLOSED): Original baseline identity '$($ip.Name)' has non-integer or malformed value."
+    }
+    $origParsed.Ident[$ip.Name] = [long]$ip.Value
+}
 if (-not $origParsed.Ident.Contains('Statuses')) {
     throw "ABORT (FAIL CLOSED): Original baseline missing required IDENT.Statuses value."
 }
@@ -3784,4 +3788,10 @@ Write-Host "RECOVERY VERIFICATION PASS: Restored RMS database matched both the o
 ```
 
    - **Recovery Success Gate:** The restored `RMS` database may be considered ready for Step 4 (application restart) **only after** all six conditions pass: (1) original baseline `Meta`/`Metrics` validation and restored SQL state assertions pass (`ONLINE`, `MULTI_USER`, `EFHistory = NULL`, and all 6 metrics match **both** `$originalPreState.Metrics` and the fixed pre-adoption invariants: `UserTables = 9`, `DisabledOrUntrustedChecks = 0`, `DisabledTriggers = 0`, `TotalChecks = 13`, `TotalTriggers = 5`, `ConvergedEmpIndexes = 0`), (2) all 9 `RMS-FP-v2` table data SHA-256 fingerprints match the original Stage C baseline, (3) all 9 schema SHA-256 fingerprints and 57 column counts match, (4) both sequences match, (5) `Statuses` identity matches, and (6) separate recovery verification evidence (`RMS_recovery_verification_<timestamp>.json` and `.txt`, including original/restored metric comparisons) is saved and readback-verified without altering the original Stage C baseline. If **any** check fails, keep maintenance mode active, do **not** start `RMS-BACKEND`, do **not** reopen traffic, and escalate unresolved recovery failures.
-4. **Reopen the application (ONLY after Recovery Verification PASS):** Start `RMS-BACKEND`, confirm clean startup and run Stage K smoke checks (Phase K.1 strictly read-only, plus optional Phase K.2 if authorized), exit maintenance mode, and archive both the original Stage C baseline (`$originalPreStatePath`) and the separate recovery verification report (`$recJsonPath`, `$recTxtPath`) alongside the rollback root cause before scheduling any retry.
+4. **Reopen the application after recovery (ONLY after Step 3 Recovery Verification PASS — NEVER trigger a second database restore on an application-only startup failure):**
+   1. **Confirm Stage A external ingress isolation remains active:** Verify the external controls recorded in Stage A (`$ingressIsolationRecord`) continue blocking both the public gateway/reverse proxy and direct backend listener ports (`5190`, `7167`, and any configured custom ports), permitting only the authorized operator testing source. If external isolation cannot be confirmed, **ABORT and do not start `RMS-BACKEND`.**
+   2. **Run Stage K Gate 2 effective connection-target and `'http'` launch-profile validation BEFORE startup:** Ensure `Assert-RmsMigrationWorkingDirAndTarget` is loaded (if the PowerShell session restarted, define ONLY the helper function from Stage F without executing Stage F migrations), validate profile `'http'` (`commandName = "Project"`, `applicationUrl = "http://localhost:5190"`) in `RMS-BACKEND/Properties/launchSettings.json`, and execute `Assert-RmsMigrationWorkingDirAndTarget -StageLabel 'Stage K' -UseLaunchProfile -LaunchProfileName 'http'`. If validation fails, **ABORT before starting `RMS-BACKEND`.**
+   3. **Start `RMS-BACKEND` explicitly with the validated launch profile:** Run `dotnet run --project RMS-BACKEND --launch-profile http` (or, if `'https'` was explicitly validated in step 2, `--launch-profile https`) under active external isolation and confirm clean startup with zero EF Core or SQL Server exceptions.
+   4. **Perform fresh post-startup independent external isolation probes BEFORE any smoke checks:** Immediately after `RMS-BACKEND` is actively listening, probe **both** the public gateway/reverse proxy and the active direct backend listener (`5190`, plus `7167` if `'https'` was selected, and any custom ports) from an independent external client / separate network path, and record the Stage K post-startup observation and UTC timestamp separately from Stage A. **If either path permits normal external user access, immediately abort smoke testing, stop `RMS-BACKEND` safely, preserve external maintenance isolation, and investigate.**
+   5. **Execute read-only smoke checks ONLY after both post-startup external probes pass:** Run Stage K Phase K.1 strictly read-only smoke checks (and optional Phase K.2 only if separately authorized; do **not** require Stage J `$postLog`, because the database was rolled back to pre-adoption Stage C parity).
+   6. **Complete recovery / Stage L sign-off BEFORE reopening traffic:** Archive the Stage A and Stage K post-startup isolation records, the untouched original Stage C baseline (`$originalPreStatePath`), the Stage D backup pair + manifest, the separate Recovery Step 3 PASS report (`$recJsonPath`, `$recTxtPath`), the smoke-test results, and the rollback root cause (marking the Stage L `Stage J Dual Verification` row `N/A — Rolled Back` and `Recovery / Rollback Status` as `Executed & Recovery Parity PASS`). Obtain explicit change-approver reopen authorization, remove external ingress isolation, and record the exact UTC traffic-reopen timestamp before scheduling any future retry.

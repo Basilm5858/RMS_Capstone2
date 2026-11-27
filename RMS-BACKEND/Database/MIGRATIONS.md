@@ -26,13 +26,13 @@ The verifier fails closed on any unmanaged user-defined database object rather t
 | Extra sequences or table triggers | **Rejected** | Only the 2 RMS ID sequences and 5 verified RMS integrity triggers in `dbo` are part of the baseline. |
 | `dbo.__EFMigrationsHistory` | **Explicitly ignored by verifier** | System-managed EF Core history table (checked separately by `RmsMigrationRunner` to enforce one-time adoption). |
 
-Use these commands only after the review gate is accepted:
+> **Historical Reference Only (Superseded for Live Adoption):** The bare CLI examples below reflect the original Phase 1/2 developer workflow and omit `--no-launch-profile`, effective connection-target validation, external ingress isolation, and dual-copy backup manifests. For any live `RMS` adoption or rollback window, follow [LIVE_ADOPTION_RUNBOOK.md](LIVE_ADOPTION_RUNBOOK.md) exclusively (which enforces `--no-launch-profile` on Stages F/H/I/J and explicit `--launch-profile http` validation on Stage K).
 
 ```powershell
-# Fresh empty LocalDB RMS: creates the database through the one EF migration chain.
+# Historical developer example — fresh empty LocalDB RMS (for live adoption, use LIVE_ADOPTION_RUNBOOK.md with --no-launch-profile):
 dotnet run --project RMS-BACKEND -- --apply-migrations
 
-# Existing RMS: verifier first, then records only the baseline history row.
+# Historical developer example — existing RMS baseline adoption (for live adoption, use LIVE_ADOPTION_RUNBOOK.md with --no-launch-profile):
 dotnet run --project RMS-BACKEND -- --apply-migrations --adopt-existing-baseline
 ```
 
