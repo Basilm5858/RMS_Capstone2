@@ -111,6 +111,94 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
         }
     }
 
+    [Trait("Category", "Authentication")]
+    [Fact]
+    public async Task Legacy_plaintext_account_can_change_password_over_http_and_migrates_to_hash()
+    {
+        using var factory = fixture.CreateFactory();
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var targetDatabase = db.Database.GetDbConnection().Database;
+        Assert.Equal(fixture.DatabaseName, targetDatabase);
+        Assert.StartsWith("RMS_EF_Test_", targetDatabase, StringComparison.Ordinal);
+        Assert.NotEqual("RMS", targetDatabase, StringComparer.OrdinalIgnoreCase);
+
+        var code = "RMS_LEGACY_" + Guid.NewGuid().ToString("N")[..12];
+        var creationPassword = "creation9x-" + Guid.NewGuid().ToString("N")[..8];
+        var legacyPlaintext = "legacy9x-" + Guid.NewGuid().ToString("N")[..8];
+        var newPassword = "migrated9x-" + Guid.NewGuid().ToString("N")[..8];
+        var hrToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId);
+        try
+        {
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hrToken);
+            using var created = await client.PostAsJsonAsync("/api/employees", new
+            {
+                code, name = "Legacy plaintext migration test", password = creationPassword,
+                dateOfEmployment = new DateTime(2020, 1, 1), employeeRole = 0,
+                employeeLevelId = 1, departmentID = 7
+            });
+            Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+            var createdEmployee = await db.Employees.AsNoTracking().SingleAsync(e => e.Code == code);
+
+            // Simulate an account created before password hashing was introduced.
+            Assert.Equal(1, await db.Employees.Where(e => e.Id == createdEmployee.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(e => e.Password, legacyPlaintext)));
+            var legacyEmployee = await db.Employees.AsNoTracking().SingleAsync(e => e.Id == createdEmployee.Id);
+            Assert.Equal(legacyPlaintext, legacyEmployee.Password);
+            Assert.False(legacyEmployee.Password.StartsWith(PasswordProtector.IdentityV3HashPrefix, StringComparison.Ordinal));
+
+            client.DefaultRequestHeaders.Authorization = null;
+            using var signedIn = await client.PostAsJsonAsync("/api/auth/login",
+                new { code, password = legacyPlaintext });
+            Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
+            using var loginJson = JsonDocument.Parse(await signedIn.Content.ReadAsStringAsync());
+            var oldToken = loginJson.RootElement.GetProperty("token").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(oldToken));
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", oldToken);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/auth/me")).StatusCode);
+
+            using var changed = await client.PostAsJsonAsync("/api/auth/change-password",
+                new { currentPassword = legacyPlaintext, newPassword });
+            Assert.Equal(HttpStatusCode.NoContent, changed.StatusCode);
+
+            var migrated = await db.Employees.AsNoTracking().SingleAsync(e => e.Id == createdEmployee.Id);
+            Assert.NotEqual(legacyPlaintext, migrated.Password);
+            Assert.NotEqual(newPassword, migrated.Password);
+            Assert.StartsWith(PasswordProtector.IdentityV3HashPrefix, migrated.Password, StringComparison.Ordinal);
+            Assert.InRange(migrated.Password.Length, 1, PasswordProtector.MaxStoredPasswordLength);
+            Assert.False(PasswordProtector.Verify(migrated, legacyPlaintext));
+            Assert.True(PasswordProtector.Verify(migrated, newPassword));
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/auth/me")).StatusCode);
+
+            client.DefaultRequestHeaders.Authorization = null;
+            using var oldLogin = await client.PostAsJsonAsync("/api/auth/login",
+                new { code, password = legacyPlaintext });
+            Assert.Equal(HttpStatusCode.Unauthorized, oldLogin.StatusCode);
+            using var newLogin = await client.PostAsJsonAsync("/api/auth/login",
+                new { code, password = newPassword });
+            Assert.Equal(HttpStatusCode.OK, newLogin.StatusCode);
+            using var newJson = JsonDocument.Parse(await newLogin.Content.ReadAsStringAsync());
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                "Bearer", newJson.RootElement.GetProperty("token").GetString());
+            Assert.Equal(HttpStatusCode.NoContent,
+                (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+        }
+        finally
+        {
+            var createdId = await db.Employees.AsNoTracking().Where(e => e.Code == code)
+                .Select(e => (int?)e.Id).SingleOrDefaultAsync();
+            if (createdId.HasValue)
+            {
+                await db.AuthSessions.Where(s => s.EmployeeId == createdId).ExecuteDeleteAsync();
+                await db.Employees.Where(e => e.Id == createdId).ExecuteDeleteAsync();
+            }
+            await scope.ServiceProvider.GetRequiredService<LoginAttemptGuard>().ClearAsync(code);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hrToken);
+            await client.PostAsync("/api/auth/logout", null);
+        }
+    }
+
     [Trait("Category", "Dashboard")]
     [Fact]
     public async Task Pending_stats_include_requests_awaiting_HR()
