@@ -24,19 +24,28 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var employee = await db.Employees.AsNoTracking().SingleAsync(e => e.Id == fixture.HrEmployeeId);
+        var originalPassword = employee.Password;
+        try
+        {
+            using var rejected = await client.PostAsJsonAsync("/api/auth/login",
+                new { code = employee.Code, password = "Pass@1234" });
+            Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
 
-        using var rejected = await client.PostAsJsonAsync("/api/auth/login",
-            new { code = employee.Code, password = "Pass@1234" });
-        Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
-
-        using var accepted = await client.PostAsJsonAsync("/api/auth/login",
-            new { code = employee.Code, password = employee.Password });
-        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
-        using var json = JsonDocument.Parse(await accepted.Content.ReadAsStringAsync());
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", json.RootElement.GetProperty("token").GetString());
-        Assert.Equal(HttpStatusCode.NoContent,
-            (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+            using var accepted = await client.PostAsJsonAsync("/api/auth/login",
+                new { code = employee.Code, password = originalPassword });
+            Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+            using var json = JsonDocument.Parse(await accepted.Content.ReadAsStringAsync());
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                "Bearer", json.RootElement.GetProperty("token").GetString());
+            Assert.Equal(HttpStatusCode.NoContent,
+                (await client.PostAsync("/api/auth/logout", null)).StatusCode);
+        }
+        finally
+        {
+            // Restore seeded baseline password after opportunistic rehash so shared fixture state stays deterministic.
+            await db.Employees.Where(e => e.Id == fixture.HrEmployeeId)
+                .ExecuteUpdateAsync(s => s.SetProperty(e => e.Password, originalPassword));
+        }
     }
 
     [Trait("Category", "Authentication")]
