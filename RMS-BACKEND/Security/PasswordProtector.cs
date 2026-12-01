@@ -1,5 +1,7 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Microsoft.AspNetCore.Cryptography.KeyDerivation;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 using RMS_BACKEND.Models;
@@ -38,18 +40,21 @@ public static class PasswordProtector
 
     private static readonly PasswordHasher<Employee> Hasher = new(Options.Create(HasherOptions));
 
-    private static readonly string[] UnsupportedEncodedHashPrefixes =
+    private static readonly string[] BcryptPrefixes = ["$2a$", "$2b$", "$2y$", "$2x$"];
+    private static readonly string[] Argon2Prefixes = ["$argon2id$", "$argon2i$", "$argon2d$"];
+    private static readonly string[] UnixCryptPrefixes = ["$1$", "$5$", "$6$", "$y$", "$apr1$"];
+    private static readonly string[] DjangoHashPrefixes =
     [
-        "$2a$", "$2b$", "$2y$", "$2x$",
-        "$argon2id$", "$argon2i$", "$argon2d$",
-        "$scrypt$", "$7$", "$pbkdf2-",
-        "$1$", "$5$", "$6$", "$y$", "$apr1$",
         "pbkdf2_sha256$", "pbkdf2_sha512$", "pbkdf2_sha1$",
-        "scrypt$", "argon2$", "bcrypt$", "bcrypt_sha256$",
-        "{sha}", "{ssha}", "{sha256}", "{ssha256}", "{sha512}", "{ssha512}",
-        "{md5}", "{smd5}", "{bcrypt}", "{pbkdf2}", "{argon2}", "{crypt}",
-        "sha256:", "sha512:", "sha1:", "md5:", "bcrypt:", "argon2:", "pbkdf2:", "scrypt:"
+        "scrypt$", "argon2$", "bcrypt$", "bcrypt_sha256$"
     ];
+    private static readonly string[] LdapHashPrefixes =
+    [
+        "{sha}", "{ssha}", "{sha256}", "{ssha256}", "{sha512}", "{ssha512}",
+        "{md5}", "{smd5}", "{bcrypt}", "{pbkdf2}", "{argon2}", "{crypt}"
+    ];
+    private static readonly string[] ColonHexDigestPrefixes = ["sha256:", "sha512:", "sha1:", "md5:"];
+    private static readonly string[] ColonKdfPrefixes = ["bcrypt:", "argon2:", "pbkdf2:", "scrypt:"];
 
     public static string Hash(Employee employee, string password)
     {
@@ -85,13 +90,18 @@ public static class PasswordProtector
 
         var stored = employee.Password;
 
-        if (stored.StartsWith(IdentityV3HashPrefix, StringComparison.Ordinal) || IsIdentityV2HashFormat(stored))
+        // Unconditional fail-closed routing for Identity v3 (AQAAAA*) and valid Identity v2 hashes.
+        var isIdentityV3 = stored.StartsWith(IdentityV3HashPrefix, StringComparison.Ordinal);
+        if (isIdentityV3 || IsValidIdentityV2Hash(stored))
         {
             try
             {
-                return Hasher.VerifyHashedPassword(employee, stored, password) switch
+                var result = Hasher.VerifyHashedPassword(employee, stored, password);
+                return result switch
                 {
-                    PasswordVerificationResult.Success => PasswordVerificationStatus.Success,
+                    PasswordVerificationResult.Success => isIdentityV3 && IdentityV3UsesLegacyPrf(stored)
+                        ? PasswordVerificationStatus.SuccessRehashNeeded
+                        : PasswordVerificationStatus.Success,
                     PasswordVerificationResult.SuccessRehashNeeded => PasswordVerificationStatus.SuccessRehashNeeded,
                     _ => PasswordVerificationStatus.Failed
                 };
@@ -102,8 +112,8 @@ public static class PasswordProtector
             }
         }
 
-        // Never fall back to plaintext acceptance for malformed Identity markers or unknown encoded hash formats.
-        if (IsUnsupportedEncodedHashFormat(stored))
+        // Never fall back to plaintext acceptance for detectably malformed Identity v2 or unsupported encoded formats.
+        if (IsMalformedIdentityV2Candidate(stored) || IsUnsupportedEncodedHashFormat(stored))
             return PasswordVerificationStatus.Failed;
 
         // Legacy plaintext compatibility (constant-time ordinal comparison over exact UTF-16 code units).
@@ -117,39 +127,246 @@ public static class PasswordProtector
     public static bool Verify(Employee employee, string password) =>
         IsSuccess(VerifyDetailed(employee, password));
 
+    /// <summary>
+    /// Structurally detects common unsupported encoded password hash formats without rejecting
+    /// ordinary short or free-form legacy plaintext passwords that merely share a brief prefix.
+    /// </summary>
     public static bool IsUnsupportedEncodedHashFormat(string? storedPassword)
     {
         if (string.IsNullOrEmpty(storedPassword))
             return false;
 
-        foreach (var prefix in UnsupportedEncodedHashPrefixes)
+        // Bcrypt: $2a$/$2b$/$2y$/$2x$ + 2-digit cost + '$' + payload (no whitespace).
+        foreach (var prefix in BcryptPrefixes)
         {
-            if (storedPassword.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            if (storedPassword.StartsWith(prefix, StringComparison.Ordinal)
+                && storedPassword.Length >= 20
+                && !ContainsWhitespace(storedPassword)
+                && char.IsAsciiDigit(storedPassword[4])
+                && char.IsAsciiDigit(storedPassword[5])
+                && storedPassword[6] == '$')
                 return true;
         }
 
-        // Reject other Identity-like versioned Base64 markers (e.g., corrupted AQAA* or future AgAAAA* headers).
-        if (storedPassword.StartsWith("AQAA", StringComparison.Ordinal) &&
-            !storedPassword.StartsWith(IdentityV3HashPrefix, StringComparison.Ordinal))
+        // Argon2 PHC: $argon2(id|i|d)$ + additional '$' segments (no whitespace).
+        foreach (var prefix in Argon2Prefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.Ordinal)
+                && storedPassword.Length >= 24
+                && !ContainsWhitespace(storedPassword)
+                && CountChar(storedPassword, '$') >= 3)
+                return true;
+        }
+
+        // scrypt PHC ($scrypt$params$salt$hash) and crypt-style $7$ (requires 3rd '$' and encoded body).
+        if (storedPassword.StartsWith("$scrypt$", StringComparison.Ordinal)
+            && storedPassword.Length >= 24
+            && !ContainsWhitespace(storedPassword)
+            && CountChar(storedPassword, '$') >= 3)
             return true;
 
-        if (storedPassword.StartsWith("AgAAAA", StringComparison.Ordinal))
+        if (storedPassword.StartsWith("$7$", StringComparison.Ordinal)
+            && storedPassword.Length >= 32
+            && !ContainsWhitespace(storedPassword)
+            && CountChar(storedPassword, '$') >= 3)
+            return true;
+
+        // PHC PBKDF2 ($pbkdf2-sha256$rounds$salt$hash).
+        if (storedPassword.StartsWith("$pbkdf2-", StringComparison.Ordinal)
+            && storedPassword.Length >= 24
+            && !ContainsWhitespace(storedPassword)
+            && CountChar(storedPassword, '$') >= 3)
+            return true;
+
+        // Unix / Apache crypt ($1$, $5$, $6$, $y$, $apr1$): case-sensitive ID + >=3 '$' + no whitespace.
+        foreach (var prefix in UnixCryptPrefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.Ordinal)
+                && storedPassword.Length >= 24
+                && !ContainsWhitespace(storedPassword)
+                && CountChar(storedPassword, '$') >= 3)
+                return true;
+        }
+
+        // Django / Passlib prefixed hashes (e.g., pbkdf2_sha256$260000$salt$hash).
+        foreach (var prefix in DjangoHashPrefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.Ordinal)
+                && storedPassword.Length >= 24
+                && !ContainsWhitespace(storedPassword)
+                && CountChar(storedPassword, '$') >= 3)
+                return true;
+        }
+
+        // LDAP / RFC 2307 prefixed hashes ({SSHA}..., {SHA256}...): case-insensitive tag + >=16-char encoded payload.
+        foreach (var prefix in LdapHashPrefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var payload = storedPassword.AsSpan(prefix.Length);
+                if (payload.Length >= 16 && IsEncodedPayload(payload))
+                    return true;
+            }
+        }
+
+        // Colon-prefixed hex digests (md5:, sha1:, sha256:, sha512:): case-insensitive tag + >=32-char hex/base64 payload.
+        foreach (var prefix in ColonHexDigestPrefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var payload = storedPassword.AsSpan(prefix.Length);
+                if (payload.Length >= 32 && IsHexOrBase64Payload(payload))
+                    return true;
+            }
+        }
+
+        // Colon-prefixed KDF encodings (bcrypt:, argon2:, pbkdf2:, scrypt:): case-insensitive tag + >=24-char encoded payload.
+        foreach (var prefix in ColonKdfPrefixes)
+        {
+            if (storedPassword.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                var payload = storedPassword.AsSpan(prefix.Length);
+                if (payload.Length >= 24 && IsEncodedPayload(payload))
+                    return true;
+            }
+        }
+
+        // Other Base64 Identity-like versioned markers (e.g., non-standard AQAA* PRF or future AgAAAA* header).
+        if (!storedPassword.StartsWith(IdentityV3HashPrefix, StringComparison.Ordinal)
+            && (storedPassword.StartsWith("AQAA", StringComparison.Ordinal)
+                || storedPassword.StartsWith("AgAAAA", StringComparison.Ordinal))
+            && storedPassword.Length >= 24
+            && IsValidBase64String(storedPassword))
             return true;
 
         return false;
     }
 
-    private static bool IsIdentityV2HashFormat(string storedPassword)
+    private static bool IsValidIdentityV2Hash(string storedPassword)
     {
         // Byte 0 == 0x00 encodes the first 6 bits as 'A' and bits 6..7 as 00 ('A'..'P' in char 1).
-        if (storedPassword.Length != IdentityV2Base64Length ||
-            storedPassword[0] != 'A' ||
-            storedPassword[1] is < 'A' or > 'P')
+        if (storedPassword.Length != IdentityV2Base64Length
+            || storedPassword[0] != 'A'
+            || storedPassword[1] is < 'A' or > 'P')
             return false;
 
         Span<byte> decoded = stackalloc byte[IdentityV2DecodedByteLength];
         return Convert.TryFromBase64String(storedPassword, decoded, out var bytesWritten)
             && bytesWritten == IdentityV2DecodedByteLength
             && decoded[0] == 0x00;
+    }
+
+    /// <summary>
+    /// Detects corrupted or truncated Identity v2 hash candidates (A[A-P] Base64-like payloads with
+    /// explicit Base64 structural markers such as trailing '==' or '+'/'/'/'=') while avoiding false
+    /// positives on ordinary alphanumeric legacy plaintext passwords.
+    /// </summary>
+    public static bool IsMalformedIdentityV2Candidate(string? storedPassword)
+    {
+        if (string.IsNullOrEmpty(storedPassword) || IsValidIdentityV2Hash(storedPassword))
+            return false;
+
+        if (storedPassword.Length < 44 || storedPassword.Length > 72)
+            return false;
+
+        if (storedPassword[0] != 'A' || storedPassword[1] is < 'A' or > 'P')
+            return false;
+
+        if (ContainsWhitespace(storedPassword))
+            return false;
+
+        // Case 1: Exact Identity v2 length (68) ending with "==" (characteristic of 49-byte Base64)
+        // that failed valid Base64 decoding due to corruption.
+        if (storedPassword.Length == IdentityV2Base64Length
+            && storedPassword.EndsWith("==", StringComparison.Ordinal))
+            return true;
+
+        // Case 2: Truncated or corrupted Base64 payload (length 44..72) containing explicit Base64
+        // non-alphanumeric characters ('+', '/', or '=') and only Base64 characters.
+        var hasBase64Marker = false;
+        foreach (var ch in storedPassword)
+        {
+            if (ch is '+' or '/' or '=')
+                hasBase64Marker = true;
+            else if (!char.IsAsciiLetterOrDigit(ch))
+                return false;
+        }
+
+        if (!hasBase64Marker)
+            return false;
+
+        // Confirm first 4 chars decode byte 0 == 0x00 (the Identity v2 format marker).
+        Span<byte> header = stackalloc byte[3];
+        return Convert.TryFromBase64Chars(storedPassword.AsSpan(0, 4), header, out var written)
+            && written == 3
+            && header[0] == 0x00;
+    }
+
+    private static bool IdentityV3UsesLegacyPrf(string storedHash)
+    {
+        // Identity v3 header layout: byte 0 = 0x01, bytes 1..4 = KeyDerivationPrf (big-endian UInt32).
+        // First 8 Base64 chars decode 6 bytes (bytes 0..5), covering marker + full PRF uint32.
+        if (storedHash.Length < 8)
+            return false;
+
+        Span<byte> header = stackalloc byte[6];
+        if (!Convert.TryFromBase64Chars(storedHash.AsSpan(0, 8), header, out var written) || written < 5)
+            return false;
+
+        var prf = (KeyDerivationPrf)BinaryPrimitives.ReadUInt32BigEndian(header.Slice(1, 4));
+        return prf != KeyDerivationPrf.HMACSHA512;
+    }
+
+    private static bool ContainsWhitespace(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch))
+                return true;
+        }
+        return false;
+    }
+
+    private static int CountChar(string value, char target)
+    {
+        var count = 0;
+        foreach (var ch in value)
+        {
+            if (ch == target)
+                count++;
+        }
+        return count;
+    }
+
+    private static bool IsEncodedPayload(ReadOnlySpan<char> span)
+    {
+        foreach (var ch in span)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '+' or '/' or '=' or '$' or '.' or '-' or '_' or ','))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsHexOrBase64Payload(ReadOnlySpan<char> span)
+    {
+        foreach (var ch in span)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '+' or '/' or '=' or '-' or '_'))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool IsValidBase64String(string value)
+    {
+        if (value.Length % 4 != 0 || ContainsWhitespace(value))
+            return false;
+
+        var decodedCapacity = (value.Length / 4) * 3;
+        Span<byte> buffer = decodedCapacity <= 256
+            ? stackalloc byte[decodedCapacity]
+            : new byte[decodedCapacity];
+        return Convert.TryFromBase64String(value, buffer, out _);
     }
 }

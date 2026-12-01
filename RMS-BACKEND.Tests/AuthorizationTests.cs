@@ -128,6 +128,7 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var sessions = scope.ServiceProvider.GetRequiredService<SessionService>();
         var targetDatabase = db.Database.GetDbConnection().Database;
         Assert.Equal(fixture.DatabaseName, targetDatabase);
         Assert.StartsWith("RMS_EF_Test_", targetDatabase, StringComparison.Ordinal);
@@ -137,7 +138,7 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
         var creationPassword = "creation9x-" + Guid.NewGuid().ToString("N")[..8];
         var legacyPlaintext = "legacy9x-" + Guid.NewGuid().ToString("N")[..8];
         var newPassword = "migrated9x-" + Guid.NewGuid().ToString("N")[..8];
-        var hrToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId);
+        var hrToken = await sessions.IssueAsync(fixture.HrEmployeeId);
         try
         {
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hrToken);
@@ -153,18 +154,18 @@ public class AuthorizationTests(IsolatedRmsDatabaseFixture fixture)
             // Simulate an account created before password hashing was introduced.
             Assert.Equal(1, await db.Employees.Where(e => e.Id == createdEmployee.Id)
                 .ExecuteUpdateAsync(s => s.SetProperty(e => e.Password, legacyPlaintext)));
-            var legacyEmployee = await db.Employees.AsNoTracking().SingleAsync(e => e.Id == createdEmployee.Id);
-            Assert.Equal(legacyPlaintext, legacyEmployee.Password);
-            Assert.False(legacyEmployee.Password.StartsWith(PasswordProtector.IdentityV3HashPrefix, StringComparison.Ordinal));
 
-            client.DefaultRequestHeaders.Authorization = null;
-            using var signedIn = await client.PostAsJsonAsync("/api/auth/login",
-                new { code, password = legacyPlaintext });
-            Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
-            using var loginJson = JsonDocument.Parse(await signedIn.Content.ReadAsStringAsync());
-            var oldToken = loginJson.RootElement.GetProperty("token").GetString();
-            Assert.False(string.IsNullOrWhiteSpace(oldToken));
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", oldToken);
+            // Issue the test session directly via SessionService without calling POST /api/auth/login
+            // so login-time rehash does not migrate the row before POST /api/auth/change-password executes.
+            var existingSessionToken = await sessions.IssueAsync(createdEmployee.Id);
+            Assert.False(string.IsNullOrWhiteSpace(existingSessionToken));
+
+            // Confirm the database still stores the exact legacy plaintext immediately before ChangePassword.
+            var beforeChange = await db.Employees.AsNoTracking().SingleAsync(e => e.Id == createdEmployee.Id);
+            Assert.Equal(legacyPlaintext, beforeChange.Password);
+            Assert.False(beforeChange.Password.StartsWith(PasswordProtector.IdentityV3HashPrefix, StringComparison.Ordinal));
+
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", existingSessionToken);
             Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/auth/me")).StatusCode);
 
             using var changed = await client.PostAsJsonAsync("/api/auth/change-password",

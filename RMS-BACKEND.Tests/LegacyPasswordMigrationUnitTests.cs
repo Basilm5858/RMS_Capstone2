@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
+using Microsoft.AspNetCore.Cryptography.KeyDerivation;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 using RMS_BACKEND.Models;
@@ -9,7 +11,8 @@ namespace RMS_BACKEND.Tests;
 
 /// <summary>
 /// Strictly in-memory, database-free unit tests for <see cref="PasswordProtector"/> verification
-/// classification, rehash detection, and fail-closed handling of malformed or unsupported hash formats.
+/// classification, rehash detection (Identity V2, V3 low iterations, V3 HMAC-SHA256 PRF),
+/// malformed V2/V3 fail-closed behavior, and structural unsupported-format recognition.
 /// Never connects to SQL Server or LocalDB.
 /// </summary>
 public sealed class LegacyPasswordMigrationUnitTests
@@ -21,6 +24,23 @@ public sealed class LegacyPasswordMigrationUnitTests
         for (var i = 0; i < length; i++)
             chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
         return new string(chars);
+    }
+
+    internal static string CreateHistoricalIdentityV3Hash(string password, KeyDerivationPrf prf, int iterationCount)
+    {
+        const int saltLength = 16;
+        const int subkeyLength = 32;
+        var salt = RandomNumberGenerator.GetBytes(saltLength);
+        var subkey = KeyDerivation.Pbkdf2(password, salt, prf, iterationCount, subkeyLength);
+
+        var outputBytes = new byte[13 + saltLength + subkeyLength];
+        outputBytes[0] = 0x01; // ASP.NET Core Identity v3 format marker
+        BinaryPrimitives.WriteUInt32BigEndian(outputBytes.AsSpan(1, 4), (uint)prf);
+        BinaryPrimitives.WriteUInt32BigEndian(outputBytes.AsSpan(5, 4), (uint)iterationCount);
+        BinaryPrimitives.WriteUInt32BigEndian(outputBytes.AsSpan(9, 4), saltLength);
+        Buffer.BlockCopy(salt, 0, outputBytes, 13, saltLength);
+        Buffer.BlockCopy(subkey, 0, outputBytes, 13 + saltLength, subkeyLength);
+        return Convert.ToBase64String(outputBytes);
     }
 
     [Trait("Category", "PasswordLifecycle")]
@@ -104,16 +124,19 @@ public sealed class LegacyPasswordMigrationUnitTests
     }
 
     [Trait("Category", "PasswordLifecycle")]
-    [Fact]
-    public void Identity_v2_hash_returns_success_rehash_needed_and_never_accepts_hash_as_plaintext()
+    [Theory]
+    [InlineData(10_000)]
+    [InlineData(100_000)]
+    public void Identity_v3_hmac_sha256_prf_hash_returns_success_rehash_needed(int iterationCount)
     {
         var rawPassword = NewSyntheticPassword(18);
-        var employee = new Employee { Id = 14, Code = "EMP-V2" };
-        var v2Hasher = new PasswordHasher<Employee>(Options.Create(new PasswordHasherOptions
+        var employee = new Employee
         {
-            CompatibilityMode = PasswordHasherCompatibilityMode.IdentityV2
-        }));
-        employee.Password = v2Hasher.HashPassword(employee, rawPassword);
+            Id = 130,
+            Code = "EMP-V3-SHA256",
+            Password = CreateHistoricalIdentityV3Hash(rawPassword, KeyDerivationPrf.HMACSHA256, iterationCount)
+        };
+        Assert.StartsWith(PasswordProtector.IdentityV3HashPrefix, employee.Password, StringComparison.Ordinal);
 
         var status = PasswordProtector.VerifyDetailed(employee, rawPassword);
 
@@ -122,6 +145,57 @@ public sealed class LegacyPasswordMigrationUnitTests
         Assert.True(PasswordProtector.RequiresRehash(status));
         Assert.Equal(PasswordVerificationStatus.Failed, PasswordProtector.VerifyDetailed(employee, rawPassword + "x"));
         Assert.Equal(PasswordVerificationStatus.Failed, PasswordProtector.VerifyDetailed(employee, employee.Password));
+    }
+
+    [Trait("Category", "PasswordLifecycle")]
+    [Fact]
+    public void Identity_v2_hashes_across_salt_nibbles_return_success_rehash_needed_and_never_accept_hash_as_plaintext()
+    {
+        var rawPassword = NewSyntheticPassword(18);
+        var v2Hasher = new PasswordHasher<Employee>(Options.Create(new PasswordHasherOptions
+        {
+            CompatibilityMode = PasswordHasherCompatibilityMode.IdentityV2
+        }));
+
+        // Verify multiple freshly generated V2 hashes (covering varied random salt nibbles 'A'..'P').
+        for (var i = 0; i < 8; i++)
+        {
+            var employee = new Employee { Id = 14 + i, Code = $"EMP-V2-{i}" };
+            employee.Password = v2Hasher.HashPassword(employee, rawPassword);
+
+            Assert.Equal(PasswordVerificationStatus.SuccessRehashNeeded, PasswordProtector.VerifyDetailed(employee, rawPassword));
+            Assert.Equal(PasswordVerificationStatus.Failed, PasswordProtector.VerifyDetailed(employee, rawPassword + "x"));
+            Assert.Equal(PasswordVerificationStatus.Failed, PasswordProtector.VerifyDetailed(employee, employee.Password));
+        }
+    }
+
+    [Trait("Category", "PasswordLifecycle")]
+    [Fact]
+    public void Malformed_or_truncated_identity_v2_candidates_fail_closed_without_plaintext_fallback()
+    {
+        var v2Hasher = new PasswordHasher<Employee>(Options.Create(new PasswordHasherOptions
+        {
+            CompatibilityMode = PasswordHasherCompatibilityMode.IdentityV2
+        }));
+        var validV2 = v2Hasher.HashPassword(new Employee { Id = 140 }, NewSyntheticPassword(16));
+
+        // 1. Corrupted 68-char Identity V2 hash retaining trailing "=="
+        var corrupted68 = validV2[..20] + "!" + validV2[21..];
+        Assert.Equal(68, corrupted68.Length);
+        Assert.EndsWith("==", corrupted68, StringComparison.Ordinal);
+
+        // 2. Truncated Identity V2 Base64 payload (48 chars with explicit '+' or '/' or '=')
+        var truncated48 = validV2[..44] + "+/==";
+        // 3. Truncated Identity V2 Base64 payload (60 chars with '=' padding)
+        var truncated60 = validV2[..58] + "==";
+
+        foreach (var malformedV2 in new[] { corrupted68, truncated48, truncated60 })
+        {
+            var employee = new Employee { Id = 141, Code = "EMP-BADV2", Password = malformedV2 };
+            Assert.True(PasswordProtector.IsMalformedIdentityV2Candidate(malformedV2));
+            Assert.Equal(PasswordVerificationStatus.Failed, PasswordProtector.VerifyDetailed(employee, malformedV2));
+            Assert.False(PasswordProtector.Verify(employee, malformedV2));
+        }
     }
 
     [Trait("Category", "PasswordLifecycle")]
@@ -144,17 +218,27 @@ public sealed class LegacyPasswordMigrationUnitTests
     [InlineData("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")]
     [InlineData("$2b$12$abcdefghijklmnopqrstuvwxyz0123456789012345678901234")]
     [InlineData("$2y$10$abcdefghijklmnopqrstuv1234567890123456789012345678901")]
+    [InlineData("$2b$12$truncated_bcrypt_candidate")]
     [InlineData("$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG")]
     [InlineData("$argon2i$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG")]
     [InlineData("$scrypt$ln=16,r=8,p=1$c29tZXNhbHQ$hashvalue")]
-    [InlineData("$6$rounds=5000$usesomesillystri$D4IrlXatmP7rx3P3InaxBeoomnAihCKRVQP22JZ6EY47Wc6BkroIuUUBOov1i.S5KPgErtP/EN5mcO.ChWQW21")]
+    [InlineData("$7$C6..../....SodiumChloride$kBGj9fHznVYFQMEn/qDCfrDevf9YDtcSiB6/00")]
+    [InlineData("$pbkdf2-sha256$29000$c29tZXNhbHQ$hashvalue1234567890")]
+    [InlineData("$1$saltsalt$hasheddigestvalue12345")]
     [InlineData("$5$rounds=5000$usesomesillystri$hashvalue")]
+    [InlineData("$6$rounds=5000$usesomesillystri$D4IrlXatmP7rx3P3InaxBeoomnAihCKRVQP22JZ6EY47Wc6BkroIuUUBOov1i.S5KPgErtP/EN5mcO.ChWQW21")]
+    [InlineData("$y$j9T$saltsaltsalt$hashvalue1234567890")]
+    [InlineData("$apr1$saltsalt$hasheddigestvalue12345")]
     [InlineData("pbkdf2_sha256$260000$saltvalue$hashvalue=")]
     [InlineData("{SSHA}6k2+5r8q9x0y1z2a3b4c5d6e7f8g9h0i")]
+    [InlineData("{ssha}6k2+5r8q9x0y1z2a3b4c5d6e7f8g9h0i")]
     [InlineData("{SHA256}e3b0c44298fc1c149afbf4c8996fb924")]
     [InlineData("sha256:e3b0c44298fc1c149afbf4c8996fb924")]
+    [InlineData("SHA256:E3B0C44298FC1C149AFBF4C8996FB924")]
+    [InlineData("md5:d41d8cd98f00b204e9800998ecf8427e")]
+    [InlineData("MD5:D41D8CD98F00B204E9800998ECF8427E")]
     [InlineData("AgAAAAIAAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIw==")]
-    [InlineData("AQAA_UNKNOWN_MARKER_PAYLOAD")]
+    [InlineData("AQAABQAAAAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIw==")]
     public void Unknown_or_unsupported_encoded_hash_formats_fail_closed_without_plaintext_fallback(string unsupportedEncoded)
     {
         var employee = new Employee { Id = 16, Code = "EMP-UNSUP", Password = unsupportedEncoded };
@@ -166,14 +250,33 @@ public sealed class LegacyPasswordMigrationUnitTests
     }
 
     [Trait("Category", "PasswordLifecycle")]
-    [Fact]
-    public void Legacy_plaintext_containing_dollar_signs_is_not_misclassified_as_encoded_hash()
+    [Theory]
+    [InlineData("$Secret$2026!")]
+    [InlineData("$1$MillionDollar")]
+    [InlineData("$5$MyPass2026")]
+    [InlineData("$6$Secret999")]
+    [InlineData("$7$LuckySeven!")]
+    [InlineData("$Y$temPass2026")]
+    [InlineData("$y$MyLongLegacyPasswordWithoutThirdDelimiter2026")]
+    [InlineData("$2a$helloWorld2026")]
+    [InlineData("md5:myPassword")]
+    [InlineData("MD5:MyLongLegacyPlaintextPasswordWithPunctuation!2026")]
+    [InlineData("sha1:helloWorld!")]
+    [InlineData("{sha}12345")]
+    [InlineData("{md5} my secret passphrase with spaces 2026")]
+    [InlineData("AQAA12345")]
+    [InlineData("AQAA-my-long-legacy-password-2026!")]
+    [InlineData("AdminLegacyPassword2026!")]
+    [InlineData("AA12345678901234567890")]
+    [InlineData("APasswordPhraseThatIsLongAndStartsWithAP2026123456")]
+    public void Legitimate_legacy_plaintext_sharing_short_prefixes_remains_compatible(string legacyPlaintext)
     {
-        const string legacyWithDollar = "$Secret$2026!";
-        var employee = new Employee { Id = 17, Code = "EMP-DOLLAR", Password = legacyWithDollar };
+        var employee = new Employee { Id = 17, Code = "EMP-COMPAT", Password = legacyPlaintext };
 
-        Assert.False(PasswordProtector.IsUnsupportedEncodedHashFormat(legacyWithDollar));
-        Assert.Equal(PasswordVerificationStatus.SuccessLegacyPlaintext, PasswordProtector.VerifyDetailed(employee, legacyWithDollar));
+        Assert.False(PasswordProtector.IsMalformedIdentityV2Candidate(legacyPlaintext));
+        Assert.False(PasswordProtector.IsUnsupportedEncodedHashFormat(legacyPlaintext));
+        Assert.Equal(PasswordVerificationStatus.SuccessLegacyPlaintext, PasswordProtector.VerifyDetailed(employee, legacyPlaintext));
+        Assert.True(PasswordProtector.Verify(employee, legacyPlaintext));
     }
 
     [Trait("Category", "PasswordLifecycle")]
