@@ -6,27 +6,49 @@ const CustomSelect = ({
     options = [],
     value,
     onChange,
+    onBlur,
     placeholder = "Select option",
     label,
-    className = ""
+    className = "",
+    id,
+    error,
+    ariaDescribedBy,
+    disabled = false,
 }) => {
     const [isOpen, setIsOpen] = useState(false);
+    const isOpenRef = useRef(false);
     const containerRef = useRef(null);
+    const isInvalid = Boolean(error);
+
+    useEffect(() => {
+        isOpenRef.current = isOpen;
+    }, [isOpen]);
 
     // Close when clicking outside
     useEffect(() => {
         const handleClickOutside = (event) => {
             if (containerRef.current && !containerRef.current.contains(event.target)) {
+                const wasOpen = isOpenRef.current;
                 setIsOpen(false);
+                if (wasOpen) {
+                    onBlur?.();
+                }
             }
         };
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
+    }, [onBlur]);
 
     const handleSelect = (optionValue) => {
         onChange(optionValue);
         setIsOpen(false);
+    };
+
+    const handleContainerBlur = (event) => {
+        if (!containerRef.current?.contains(event.relatedTarget)) {
+            setIsOpen(false);
+            onBlur?.();
+        }
     };
 
     const selectedOption = options.find(opt =>
@@ -38,18 +60,33 @@ const CustomSelect = ({
         : placeholder;
 
     return (
-        <div className={`custom-select-container ${className}`} ref={containerRef}
-            onKeyDown={(event) => { if (event.key === 'Escape') setIsOpen(false); }}>
-            {label && <label className="custom-select-label">{label}</label>}
+        <div
+            className={`custom-select-container ${className}`}
+            ref={containerRef}
+            onBlur={handleContainerBlur}
+            onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                    setIsOpen(false);
+                    onBlur?.();
+                }
+            }}
+        >
+            {label && <label className="custom-select-label" htmlFor={id}>{label}</label>}
 
             <div className="custom-select-wrapper">
                 <button
+                    id={id}
                     type="button"
-                    className={`custom-select-trigger ${isOpen ? 'active' : ''}`}
-                    onClick={() => setIsOpen(!isOpen)}
+                    disabled={disabled}
+                    className={`custom-select-trigger ${isOpen ? 'active' : ''} ${isInvalid ? 'invalid' : ''}`.trim()}
+                    onClick={() => {
+                        if (!disabled) setIsOpen(!isOpen);
+                    }}
                     aria-label={label || placeholder}
                     aria-expanded={isOpen}
                     aria-haspopup="true"
+                    aria-invalid={isInvalid ? 'true' : undefined}
+                    aria-describedby={ariaDescribedBy || undefined}
                 >
                     <span className={`selected-text ${!selectedOption ? 'placeholder' : ''}`}>
                         {displayValue}

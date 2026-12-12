@@ -47,6 +47,20 @@
     background: #FFFFFF;
 }
 
+.custom-select-trigger.invalid {
+    border-color: #DC2626;
+}
+
+.custom-select-trigger.invalid:hover {
+    border-color: #B91C1C;
+}
+
+.custom-select-trigger.invalid.active,
+.custom-select-trigger.invalid:focus-visible {
+    border-color: #DC2626;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12);
+}
+
 .selected-text {
     font-size: 0.9rem;
     font-weight: 600;
@@ -69,6 +83,10 @@
 .custom-select-trigger.active .select-chevron {
     transform: rotate(180deg);
     color: var(--color-primary-deep);
+}
+
+.custom-select-trigger.invalid .select-chevron {
+    color: #DC2626;
 }
 
 /* Dropdown Menu */

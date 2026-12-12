@@ -3,10 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using RMS_BACKEND.Data;
 using RMS_BACKEND.Security;
@@ -14,31 +11,18 @@ using Xunit;
 
 namespace RMS_BACKEND.Tests;
 
-public class TransactionValidationTests
+[Collection(IsolatedRmsDatabaseCollection.Name)]
+public class TransactionValidationTests(IsolatedRmsDatabaseFixture fixture)
 {
-    private sealed class RmsFactory : WebApplicationFactory<Program>
-    {
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
-        {
-            builder.UseEnvironment("Testing");
-            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(
-                new Dictionary<string, string?>
-                {
-                    ["ConnectionStrings:DefaultConnection"] =
-                        @"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;"
-                }));
-        }
-    }
-
     [Trait("Category", "Performance")]
     [Fact]
     public async Task Organization_request_lists_are_pageable_and_bounded()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(1));
+            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId));
 
         using var response = await client.GetAsync("/api/transactions/all?page=1&pageSize=1");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -62,14 +46,14 @@ public class TransactionValidationTests
     [InlineData("/api/transactions/filter", "{\"groupBy\":\"arbitrary\"}")]
     public async Task Invalid_json_contracts_return_400_without_writes(string endpoint, string json)
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var employeeCount = await db.Employees.CountAsync(e => e.Code == "DTO_TEST_INVALID");
         var transactionCount = await db.Transactions.CountAsync(t => t.LeaveRationale == "DTO_TEST_INVALID");
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(1));
+            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId));
         using var content = new StringContent(json, Encoding.UTF8, "application/json");
         using var response = await client.PostAsync(endpoint, content);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -83,11 +67,11 @@ public class TransactionValidationTests
     [Fact]
     public async Task Fifty_independent_concurrent_requests_receive_unique_ids()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var marker = "RMS_AUTOTEST_50_" + Guid.NewGuid().ToString("N");
         try
@@ -98,7 +82,7 @@ public class TransactionValidationTests
                 var date = start.AddDays(offset).ToString("yyyy-MM-dd");
                 return client.PostAsJsonAsync("/api/transactions", new
                 {
-                    transactionTypesID = 4, startDate = date, endDate = date, leaveRationale = marker
+                    transactionTypesID = 5, startDate = date, endDate = date, leaveRationale = marker
                 });
             });
             var responses = await Task.WhenAll(operations);
@@ -123,18 +107,18 @@ public class TransactionValidationTests
     [Fact]
     public async Task Two_simultaneous_overlapping_requests_cannot_both_be_saved()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2));
+            "Bearer", await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId));
         var marker = "RMS_AUTOTEST_OVERLAP_RACE_" + Guid.NewGuid().ToString("N");
         try
         {
             var payload = new
             {
-                transactionTypesID = 4, startDate = "2027-07-01", endDate = "2027-07-01",
+                transactionTypesID = 5, startDate = "2027-07-01", endDate = "2027-07-01",
                 leaveRationale = marker
             };
             var responses = await Task.WhenAll(
@@ -160,16 +144,16 @@ public class TransactionValidationTests
     [Fact]
     public async Task Competing_final_decisions_record_exactly_one_winner()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var employeeClient = factory.CreateClient();
         using var hrClient = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var sessionService = scope.ServiceProvider.GetRequiredService<SessionService>();
         employeeClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", await sessionService.IssueAsync(2));
+            "Bearer", await sessionService.IssueAsync(fixture.PrimaryEmployeeId));
         hrClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
-            "Bearer", await sessionService.IssueAsync(1));
+            "Bearer", await sessionService.IssueAsync(fixture.HrEmployeeId));
         var marker = "RMS_AUTOTEST_DECISION_RACE_" + Guid.NewGuid().ToString("N");
         int? requestId = null;
         try
@@ -210,11 +194,11 @@ public class TransactionValidationTests
     [Fact]
     public async Task Hr_approval_records_actor_and_transition_in_database()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var employeeToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        var employeeToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", employeeToken);
         var marker = "RMS_AUTOTEST_AUDIT_" + Guid.NewGuid().ToString("N");
         int? transactionId = null;
@@ -228,7 +212,7 @@ public class TransactionValidationTests
             Assert.Equal(HttpStatusCode.OK, created.StatusCode);
             transactionId = await db.Transactions.AsNoTracking()
                 .Where(t => t.LeaveRationale == marker).Select(t => t.Id).SingleAsync();
-            var hrToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(1);
+            var hrToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.HrEmployeeId);
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", hrToken);
             using var approved = await client.PostAsJsonAsync(
                 $"/api/transactions/{transactionId}/approve", new { responseMessage = "Audit test" });
@@ -242,7 +226,7 @@ public class TransactionValidationTests
             var newStatus = await db.Database.SqlQueryRaw<int>(
                 "SELECT ToStatusId AS Value FROM dbo.RequestDecisionAudit WHERE TransactionId = {0}",
                 transactionId).SingleAsync();
-            Assert.Equal(1, actor);
+            Assert.Equal(fixture.HrEmployeeId, actor);
             Assert.Equal(1, oldStatus);
             Assert.Equal(3, newStatus);
         }
@@ -250,10 +234,8 @@ public class TransactionValidationTests
         {
             if (transactionId.HasValue)
             {
-                if (await db.Database.SqlQueryRaw<int>(
-                    "SELECT COUNT(*) AS Value FROM sys.tables WHERE name = 'RequestDecisionAudit'").SingleAsync() > 0)
-                    await db.Database.ExecuteSqlRawAsync(
-                        "DELETE FROM dbo.RequestDecisionAudit WHERE TransactionId = {0}", transactionId);
+                await db.Database.ExecuteSqlRawAsync(
+                    "DELETE FROM dbo.RequestDecisionAudit WHERE TransactionId = {0}", transactionId);
                 db.Transactions.RemoveRange(await db.Transactions.Where(t => t.Id == transactionId).ToListAsync());
                 await db.SaveChangesAsync();
             }
@@ -269,12 +251,13 @@ public class TransactionValidationTests
     public async Task Invalid_or_overlapping_or_unaffordable_request_is_rejected_without_SQL_leak(
         int typeId, string start, string end)
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        Assert.Equal("RMS", db.Database.GetDbConnection().Database);
-        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        Assert.Equal(fixture.DatabaseName, db.Database.GetDbConnection().Database);
+        Assert.NotEqual("RMS", db.Database.GetDbConnection().Database);
+        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var marker = "RMS_AUTOTEST_VALIDATION_" + Guid.NewGuid().ToString("N");
         try
@@ -294,7 +277,6 @@ public class TransactionValidationTests
         }
         finally
         {
-            // Only rows created by this exact test marker are eligible for cleanup.
             var testRows = await db.Transactions.Where(t => t.LeaveRationale == marker).ToListAsync();
             db.Transactions.RemoveRange(testRows);
             await db.SaveChangesAsync();
@@ -306,11 +288,11 @@ public class TransactionValidationTests
     [Fact]
     public async Task Valid_one_day_request_can_be_created_and_read_back()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var marker = "RMS_AUTOTEST_VALID_" + Guid.NewGuid().ToString("N");
         try
@@ -324,7 +306,7 @@ public class TransactionValidationTests
             });
             Assert.Equal(HttpStatusCode.OK, created.StatusCode);
             var row = await db.Transactions.AsNoTracking().SingleAsync(t => t.LeaveRationale == marker);
-            Assert.Equal(2, row.EmployeeId);
+            Assert.Equal(fixture.PrimaryEmployeeId, row.EmployeeId);
             Assert.Equal(1, row.StatusID);
             using var read = await client.GetAsync($"/api/transactions/{row.Id}");
             Assert.Equal(HttpStatusCode.OK, read.StatusCode);
@@ -342,11 +324,11 @@ public class TransactionValidationTests
     [Fact]
     public async Task Sick_leave_without_a_medical_document_is_rejected()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var marker = "RMS_AUTOTEST_SICK_NODOC_" + Guid.NewGuid().ToString("N");
         try
@@ -373,11 +355,11 @@ public class TransactionValidationTests
     [Fact]
     public async Task Sick_leave_accepts_a_real_multipart_document()
     {
-        using var factory = new RmsFactory();
+        using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(2);
+        var token = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.PrimaryEmployeeId);
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         var marker = "RMS_AUTOTEST_SICK_PDF_" + Guid.NewGuid().ToString("N");
         try
@@ -390,7 +372,7 @@ public class TransactionValidationTests
             var file = new ByteArrayContent(Encoding.ASCII.GetBytes("%PDF-1.4\nsynthetic-test-content"));
             file.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
             form.Add(file, "MedicalDocuments", "test-note.pdf");
-            using var response = await client.PostAsync("/api/transactions", form);
+            using var response = await client.PostAsync("/api/transactions/with-documents", form);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var row = await db.Transactions.AsNoTracking().SingleAsync(t => t.LeaveRationale == marker);
             var document = await db.MedicalDocuments.AsNoTracking().SingleAsync(d => d.TransactionId == row.Id);
@@ -403,7 +385,7 @@ public class TransactionValidationTests
             client.DefaultRequestHeaders.Authorization = null;
             using var anonymous = await client.GetAsync($"/api/transactions/{row.Id}/medical-documents/{document.Id}");
             Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
-            var otherToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(3);
+            var otherToken = await scope.ServiceProvider.GetRequiredService<SessionService>().IssueAsync(fixture.OtherTeamEmployeeId);
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", otherToken);
             using var otherEmployee = await client.GetAsync($"/api/transactions/{row.Id}/medical-documents/{document.Id}");
             Assert.Equal(HttpStatusCode.Forbidden, otherEmployee.StatusCode);

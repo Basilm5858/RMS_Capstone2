@@ -7,6 +7,8 @@ namespace RMS_BACKEND.Security;
 
 public sealed class SessionService(ApplicationDbContext db)
 {
+    internal ApplicationDbContext Context => db;
+
     public async Task<string> IssueAsync(int employeeId)
     {
         var secret = RandomNumberGenerator.GetBytes(32);

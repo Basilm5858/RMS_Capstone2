@@ -2,24 +2,45 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Calendar as CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react';
 import './CustomDatePicker.css';
 import { formatDateOnly, parseDateOnly } from '../utils/dateOnly';
+import { parseStrictDateOnly } from '../validation/dateValidation';
 
-const CustomDatePicker = ({ value, onChange, label, placeholder = "Select date" }) => {
+const CustomDatePicker = ({
+    value,
+    onChange,
+    onBlur,
+    label,
+    placeholder = "Select date",
+    id,
+    error,
+    ariaDescribedBy,
+}) => {
     const [isOpen, setIsOpen] = useState(false);
     const [viewSelection, setViewSelection] = useState(null);
+    const isOpenRef = useRef(false);
+    const parsedValue = value ? parseStrictDateOnly(value) : null;
     const viewDate = viewSelection && viewSelection.value === value
         ? viewSelection.date
-        : (value ? parseDateOnly(value) : new Date());
+        : (parsedValue ? parseDateOnly(value) : new Date());
     const containerRef = useRef(null);
+    const isInvalid = Boolean(error);
+
+    useEffect(() => {
+        isOpenRef.current = isOpen;
+    }, [isOpen]);
 
     useEffect(() => {
         const handleClickOutside = (event) => {
             if (containerRef.current && !containerRef.current.contains(event.target)) {
+                const wasOpen = isOpenRef.current;
                 setIsOpen(false);
+                if (wasOpen) {
+                    onBlur?.();
+                }
             }
         };
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
+    }, [onBlur]);
 
     const daysInMonth = (month, year) => new Date(year, month + 1, 0).getDate();
     const firstDayOfMonth = (month, year) => new Date(year, month, 1).getDay();
@@ -28,6 +49,13 @@ const CustomDatePicker = ({ value, onChange, label, placeholder = "Select date" 
         const selectedDate = new Date(viewDate.getFullYear(), viewDate.getMonth(), day);
         onChange(formatDateOnly(selectedDate));
         setIsOpen(false);
+    };
+
+    const handleContainerBlur = (event) => {
+        if (!containerRef.current?.contains(event.relatedTarget)) {
+            setIsOpen(false);
+            onBlur?.();
+        }
     };
 
     const changeMonth = (offset) => {
@@ -71,24 +99,44 @@ const CustomDatePicker = ({ value, onChange, label, placeholder = "Select date" 
         return calendarDays;
     };
 
+    const displayDate = parsedValue
+        ? parseDateOnly(value).toLocaleDateString()
+        : (value || placeholder);
+
     return (
-        <div className="custom-datepicker-container" ref={containerRef}
-            onKeyDown={(event) => { if (event.key === 'Escape') setIsOpen(false); }}>
-            {label && <label className="custom-datepicker-label">{label}</label>}
+        <div
+            className="custom-datepicker-container"
+            ref={containerRef}
+            onBlur={handleContainerBlur}
+            onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                    setIsOpen(false);
+                    onBlur?.();
+                }
+            }}
+        >
+            {label && (
+                <label className="custom-datepicker-label" htmlFor={id}>
+                    {label}
+                </label>
+            )}
 
             <div className="custom-datepicker-wrapper">
                 <button
+                    id={id}
                     type="button"
-                    className={`custom-datepicker-trigger ${isOpen ? 'active' : ''}`}
+                    className={`custom-datepicker-trigger ${isOpen ? 'active' : ''} ${isInvalid ? 'invalid' : ''}`.trim()}
                     onClick={() => {
                         setViewSelection(null);
                         setIsOpen(!isOpen);
                     }}
                     aria-label={label || placeholder}
                     aria-expanded={isOpen}
+                    aria-invalid={isInvalid ? 'true' : undefined}
+                    aria-describedby={ariaDescribedBy || undefined}
                 >
                     <span className={`selected-date ${!value ? 'placeholder' : ''}`}>
-                        {value ? parseDateOnly(value).toLocaleDateString() : placeholder}
+                        {displayDate}
                     </span>
                     <CalendarIcon size={18} className="calendar-icon" />
                 </button>

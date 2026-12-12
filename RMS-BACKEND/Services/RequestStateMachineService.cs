@@ -29,8 +29,8 @@ namespace RMS_BACKEND.Services
     {
         bool CanEdit(int currentStatusId, int employeeId, int requestOwnerId);
         bool CanCancel(int currentStatusId, int employeeId, int requestOwnerId);
-        bool CanApprove(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int approverId);
-        bool CanReject(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int approverId);
+        bool CanApprove(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int requestOwnerId, int approverId);
+        bool CanReject(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int requestOwnerId, int approverId);
         int GetNextStatusOnApproval(int currentStatusId, string userRole);
         int GetNextStatusOnRejection(int currentStatusId, string userRole);
         bool IsFinalStatus(int statusId);
@@ -74,8 +74,9 @@ namespace RMS_BACKEND.Services
         /// <summary>
         /// Determines if user can approve based on role and current status
         /// </summary>
-        public bool CanApprove(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int approverId)
+        public bool CanApprove(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int requestOwnerId, int approverId)
         {
+            if (requestOwnerId == approverId) return false;
             // HR can approve at any time (override)
             if (userRole == "HR")
                 return !IsFinalStatus(currentStatusId);
@@ -94,8 +95,9 @@ namespace RMS_BACKEND.Services
         /// <summary>
         /// Determines if user can reject based on role and current status
         /// </summary>
-        public bool CanReject(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int approverId)
+        public bool CanReject(int currentStatusId, string userRole, int userDepartmentId, int? requestOwnerManagerId, int requestOwnerId, int approverId)
         {
+            if (requestOwnerId == approverId) return false;
             // HR can reject at any time (override)
             if (userRole == "HR")
                 return !IsFinalStatus(currentStatusId);

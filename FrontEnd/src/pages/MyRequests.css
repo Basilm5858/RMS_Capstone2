@@ -263,6 +263,7 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: var(--spacing-md);
+    align-items: start;
 }
 
 .form-actions {
@@ -475,5 +476,9 @@
 
     .modal-content {
         width: 95%;
+    }
+
+    .form-row {
+        grid-template-columns: 1fr;
     }
 }

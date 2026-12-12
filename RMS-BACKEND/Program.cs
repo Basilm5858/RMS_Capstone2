@@ -69,6 +69,12 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
+if (RmsSchemaVerificationCli.ShouldHandle(args))
+{
+    Environment.ExitCode = await RmsSchemaVerificationCli.RunAsync(args, app.Services);
+    return;
+}
+
 if (args.Contains("--provision-initial-hr", StringComparer.Ordinal))
 {
     await InitialAdminProvisioner.RunAsync(app.Services);
@@ -78,6 +84,14 @@ if (args.Contains("--provision-initial-hr", StringComparer.Ordinal))
 if (args.Contains("--seed-demo-data", StringComparer.Ordinal))
 {
     await DemoDataSeeder.RunAsync(app.Services);
+    return;
+}
+
+if (args.Contains("--apply-migrations", StringComparer.Ordinal))
+{
+    await RmsMigrationRunner.RunAsync(app.Services,
+        args.Contains("--adopt-existing-baseline", StringComparer.Ordinal),
+        args.Contains("--allow-disposable-database", StringComparer.Ordinal));
     return;
 }
 

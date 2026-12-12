@@ -5,6 +5,7 @@ namespace RMS_BACKEND.Services
     public interface ILeaveCalculationService
     {
         double CalculateLeaveDays(Transaction transaction, TransactionType transactionType);
+        double CalculateBalanceImpact(Transaction transaction, TransactionType transactionType);
         double CalculateMonthlyAccrual(int annualLeave);
         double CalculateTotalAccruedLeave(DateTime dateOfEmployment, int annualLeave, DateTime asOfDate);
         bool IsInProbationPeriod(DateTime dateOfEmployment, DateTime asOfDate);
@@ -14,7 +15,7 @@ namespace RMS_BACKEND.Services
     public class LeaveCalculationService : ILeaveCalculationService
     {
         /// <summary>
-        /// Calculates leave days using formula: Unit × Sign × (EndDate - StartDate).Days
+        /// Calculates display/reporting leave days using Unit × calendar days, independent of balance policy sign.
         /// </summary>
         public double CalculateLeaveDays(Transaction transaction, TransactionType transactionType)
         {
@@ -22,10 +23,13 @@ namespace RMS_BACKEND.Services
                 return 0;
 
             var daysDifference = (transaction.EndDate.Date - transaction.StartDate.Date).Days + 1;
-            var calculatedDays = (double)transactionType.Unit * transactionType.Sign * daysDifference;
+            var calculatedDays = (double)transactionType.Unit * daysDifference;
 
             return calculatedDays;
         }
+
+        public double CalculateBalanceImpact(Transaction transaction, TransactionType transactionType) =>
+            CalculateLeaveDays(transaction, transactionType) * transactionType.Sign;
 
         /// <summary>
         /// Calculates monthly accrual: Total Annual Leave / 12

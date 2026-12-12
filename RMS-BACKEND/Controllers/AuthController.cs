@@ -47,13 +47,15 @@ namespace RMS_BACKEND.Controllers
                     return Unauthorized(new { message = "Invalid credentials" });
                 if (!await _loginGuard.TryAcquireAsync(request.Code))
                     return StatusCode(429, new { message = "Too many login attempts; try again later" });
-                var employee = await _employeeRepo.AuthenticateAsync(request.Code, request.Password);
+                var authenticated = await _employeeRepo.AuthenticateAndIssueSessionAsync(
+                    request.Code, request.Password, _sessions);
 
-                if (employee == null)
+                if (authenticated == null)
                     return Unauthorized(new { message = "Invalid credentials" });
 
                 await _loginGuard.ClearAsync(request.Code);
 
+                var employee = authenticated.Employee;
                 var isManager = employee.EmployeeRole == Models.EmployeeRole.Manager;
                 var role = _stateMachine.DetermineUserRole(employee.DepartmentID, isManager);
 
@@ -67,7 +69,7 @@ namespace RMS_BACKEND.Controllers
                     Role = role,
                     IsManager = isManager,
                     ManagerId = employee.ManagerId,
-                    Token = await _sessions.IssueAsync(employee.Id)
+                    Token = authenticated.Token
                 };
 
                 return Ok(response);
@@ -105,6 +107,23 @@ namespace RMS_BACKEND.Controllers
             });
         }
 
+        public static string? TryApplyPasswordChange(Models.Employee employee, string? currentPassword, string? newPassword)
+        {
+            if (string.IsNullOrWhiteSpace(currentPassword) ||
+                string.IsNullOrWhiteSpace(newPassword) ||
+                newPassword.Length < 9 || newPassword.Length > 128)
+                return "New password must be 9–128 characters";
+
+            if (!PasswordProtector.Verify(employee, currentPassword))
+                return "Current password is incorrect";
+
+            if (string.Equals(currentPassword, newPassword, StringComparison.Ordinal))
+                return "New password must be different";
+
+            employee.Password = PasswordProtector.Hash(employee, newPassword);
+            return null;
+        }
+
         [HttpPost("change-password")]
         public async Task<IActionResult> ChangePassword([FromBody] ChangePasswordRequestDto request)
         {
@@ -113,19 +132,54 @@ namespace RMS_BACKEND.Controllers
                 request.NewPassword.Length < 9 || request.NewPassword.Length > 128)
                 return BadRequest(new { message = "New password must be 9–128 characters" });
 
-            var employee = await _db.Employees.FirstOrDefaultAsync(e => e.Id == User.EmployeeId() && !e.IsDeleted);
-            if (employee is null) return Unauthorized();
-            if (!string.Equals(employee.Password, request.CurrentPassword, StringComparison.Ordinal))
-                return BadRequest(new { message = "Current password is incorrect" });
-            if (request.CurrentPassword == request.NewPassword)
-                return BadRequest(new { message = "New password must be different" });
+            var employeeId = User.EmployeeId();
+            var preRead = await _db.Employees.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.Id == employeeId && !e.IsDeleted);
+            if (preRead is null) return Unauthorized();
 
-            employee.Password = request.NewPassword;
-            var now = DateTime.UtcNow;
+            var preReadPassword = preRead.Password;
+            var changeError = TryApplyPasswordChange(preRead, request.CurrentPassword, request.NewPassword);
+            if (changeError is not null)
+                return BadRequest(new { message = changeError });
+
+            var newPasswordHash = preRead.Password;
+
+            // Coordinate with Login using the exact same employee-row UPDLOCK, HOLDLOCK and lock order (Employees -> AuthSessions).
             await using var transaction = await _db.Database.BeginTransactionAsync();
-            await _db.AuthSessions.Where(s => s.EmployeeId == employee.Id && s.RevokedUtc == null)
+            var locked = await EmployeeRepository.LockEmployeeCredentialRowAsync(_db, employeeId);
+            if (locked is null || locked.IsDeleted)
+            {
+                await transaction.RollbackAsync();
+                return Unauthorized();
+            }
+
+            if (!string.Equals(locked.Password, preReadPassword, StringComparison.Ordinal))
+            {
+                var lockedCandidate = new Models.Employee { Id = locked.Id, Password = locked.Password };
+                var lockedError = TryApplyPasswordChange(lockedCandidate, request.CurrentPassword, request.NewPassword);
+                if (lockedError is not null)
+                {
+                    await transaction.RollbackAsync();
+                    return BadRequest(new { message = lockedError });
+                }
+
+                newPasswordHash = lockedCandidate.Password;
+            }
+
+            var updatedRows = await EmployeeRepository.ExecuteConditionalPasswordUpdateAsync(
+                _db,
+                employeeId,
+                locked.Password,
+                newPasswordHash);
+            if (updatedRows != 1)
+            {
+                await transaction.RollbackAsync();
+                return StatusCode(409, new { message = "Password state changed concurrently; please retry" });
+            }
+
+            var now = DateTime.UtcNow;
+            await _db.AuthSessions.Where(s => s.EmployeeId == employeeId && s.RevokedUtc == null)
                 .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.RevokedUtc, now));
-            await _db.SaveChangesAsync();
             await transaction.CommitAsync();
             return NoContent();
         }

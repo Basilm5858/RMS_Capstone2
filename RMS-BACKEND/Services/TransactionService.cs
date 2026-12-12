@@ -98,6 +98,9 @@ namespace RMS_BACKEND.Services
         public async Task<TransactionResponseDto> UpdateTransactionAsync(int employeeId, UpdateTransactionRequestDto request, IReadOnlyList<MedicalDocumentInput>? documents = null)
         {
             await using var dbTransaction = await _db.Database.BeginTransactionAsync();
+            // Always acquire employee-level lock before request-level lock to serialize
+            // Create/Update balance checks for the same employee without deadlocks.
+            await LockEmployeeRequestsAsync(employeeId);
             await LockRequestAsync(request.Id);
             var transaction = await _transactionRepo.GetByIdAsync(request.Id);
             if (transaction == null)
@@ -189,6 +192,8 @@ namespace RMS_BACKEND.Services
             var transaction = await _transactionRepo.GetByIdAsync(transactionId);
             if (transaction == null)
                 throw new KeyNotFoundException("Transaction not found");
+            if (transaction.TransactionTypesID == 4)
+                throw new ArgumentException("Bonus leave cannot be approved through the employee request workflow");
 
             var approver = await _employeeRepo.GetByIdAsync(approverId);
             if (approver == null)
@@ -200,7 +205,8 @@ namespace RMS_BACKEND.Services
                 throw new UnauthorizedAccessException("Request is outside this manager's team");
 
             // Check if approver can approve
-            if (!_stateMachine.CanApprove(transaction.StatusID, role, approver.DepartmentID, transaction.Employee?.ManagerId, approverId))
+            if (!_stateMachine.CanApprove(transaction.StatusID, role, approver.DepartmentID, transaction.Employee?.ManagerId,
+                transaction.EmployeeId, approverId))
                 throw new UnauthorizedAccessException("You do not have permission to approve this request.");
 
             // Update status
@@ -244,7 +250,8 @@ namespace RMS_BACKEND.Services
                 throw new UnauthorizedAccessException("Request is outside this manager's team");
 
             // Check if rejecter can reject
-            if (!_stateMachine.CanReject(transaction.StatusID, role, rejecter.DepartmentID, transaction.Employee?.ManagerId, rejecterId))
+            if (!_stateMachine.CanReject(transaction.StatusID, role, rejecter.DepartmentID, transaction.Employee?.ManagerId,
+                transaction.EmployeeId, rejecterId))
                 throw new UnauthorizedAccessException("You do not have permission to reject this request.");
 
             // Update status
@@ -347,8 +354,8 @@ namespace RMS_BACKEND.Services
 
         private TransactionResponseDto MapToDto(Transaction transaction, int requestingEmployeeId)
         {
-            var calculatedDays = transaction.TransactionType != null 
-                ? Math.Abs(_calculationService.CalculateLeaveDays(transaction, transaction.TransactionType))
+            var calculatedDays = transaction.TransactionType != null
+                ? _calculationService.CalculateLeaveDays(transaction, transaction.TransactionType)
                 : 0;
 
             var canEdit = _stateMachine.CanEdit(transaction.StatusID, requestingEmployeeId, transaction.EmployeeId);

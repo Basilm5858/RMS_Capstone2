@@ -1,22 +1,25 @@
 using Microsoft.EntityFrameworkCore;
-using RMS_BACKEND.Data;
 using RMS_BACKEND.Repositories;
 using Xunit;
 
 namespace RMS_BACKEND.Tests;
 
-public class PasswordStorageTests
+[Collection(IsolatedRmsDatabaseCollection.Name)]
+public class PasswordStorageTests(IsolatedRmsDatabaseFixture fixture)
 {
     [Trait("Category", "PasswordStorage")]
     [Fact]
     public async Task Existing_accounts_have_one_nonempty_plaintext_test_password()
     {
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(@"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;")
-            .Options;
-        await using var db = new ApplicationDbContext(options);
-        Assert.Equal("RMS", db.Database.GetDbConnection().Database);
-        var passwords = await db.Employees.AsNoTracking().Where(e => e.Id <= 5)
+        await using var db = fixture.CreateDbContext();
+        Assert.Equal(fixture.DatabaseName, db.Database.GetDbConnection().Database);
+        Assert.NotEqual("RMS", db.Database.GetDbConnection().Database);
+        var baselineIds = new[]
+        {
+            fixture.HrEmployeeId, fixture.BoardEmployeeId, fixture.ManagerEmployeeId,
+            fixture.PrimaryEmployeeId, fixture.ColleagueEmployeeId
+        };
+        var passwords = await db.Employees.AsNoTracking().Where(e => baselineIds.Contains(e.Id))
             .Select(e => e.Password).ToListAsync();
         Assert.NotEmpty(passwords);
         Assert.All(passwords, password => Assert.InRange(password.Length, 9, 128));
@@ -27,12 +30,9 @@ public class PasswordStorageTests
     [Fact]
     public async Task Employee_repository_accepts_plaintext_and_rejects_wrong_secret()
     {
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(@"Server=(localdb)\MSSQLLocalDB;Database=RMS;Trusted_Connection=True;TrustServerCertificate=True;")
-            .Options;
-        await using var db = new ApplicationDbContext(options);
+        await using var db = fixture.CreateDbContext();
         await using var transaction = await db.Database.BeginTransactionAsync();
-        var employee = await db.Employees.FirstAsync(e => e.Id == 2);
+        var employee = await db.Employees.FirstAsync(e => e.Id == fixture.PrimaryEmployeeId);
         var originalPassword = employee.Password;
         employee.Password = "temporary9";
         await db.SaveChangesAsync();

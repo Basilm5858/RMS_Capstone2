@@ -21,10 +21,12 @@ namespace RMS_BACKEND.Models
 
         public int? SubstituteEmployeeId { get; set; }
 
+        [MaxLength(500)]
         public string? LeaveRationale { get; set; }
 
         public DateTime? ResponseDate { get; set; }
 
+        [MaxLength(1000)]
         public string? ResponseMessage { get; set; }
 
         [Required]

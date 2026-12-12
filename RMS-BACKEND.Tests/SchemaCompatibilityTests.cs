@@ -4,21 +4,17 @@ using Xunit;
 
 namespace RMS_BACKEND.Tests;
 
-public class SchemaCompatibilityTests
+[Collection(IsolatedRmsDatabaseCollection.Name)]
+public class SchemaCompatibilityTests(IsolatedRmsDatabaseFixture fixture)
 {
-    private const string AuthorizedConnection =
-        @"Data Source=(localdb)\MSSQLLocalDB;Initial Catalog=RMS;Integrated Security=True;Encrypt=False";
-
     [Fact]
     [Trait("Category", "SchemaCompatibility")]
-    public async Task All_entity_sets_are_queryable_from_authorized_RMS_schema()
+    public async Task All_entity_sets_are_queryable_from_isolated_migrated_RMS_schema()
     {
-        var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer(AuthorizedConnection)
-            .Options;
-        await using var db = new ApplicationDbContext(options);
+        await using var db = fixture.CreateDbContext();
 
-        Assert.Equal("RMS", db.Database.GetDbConnection().Database);
+        Assert.Equal(fixture.DatabaseName, db.Database.GetDbConnection().Database);
+        Assert.NotEqual("RMS", db.Database.GetDbConnection().Database);
         Assert.True(await db.EmployeeLevels.CountAsync() >= 2);
         Assert.True(await db.Statuses.CountAsync() >= 11);
         Assert.True(await db.TransactionTypes.CountAsync() >= 5);
@@ -30,5 +26,8 @@ public class SchemaCompatibilityTests
             .Include(e => e.Department).FirstAsync());
         Assert.NotNull(await db.Transactions.Include(t => t.TransactionType)
             .Include(t => t.Status).FirstAsync());
+
+        // Same read-only gate used before EF baseline adoption.
+        Assert.Empty(await RmsSchemaVerifier.VerifyAsync(db));
     }
 }

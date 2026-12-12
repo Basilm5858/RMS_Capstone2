@@ -340,17 +340,13 @@ const MyRequests = () => {
                                     mode={modalMode}
                                     request={selectedRequest}
                                     onSubmit={async (formData) => {
-                                        try {
-                                            if (modalMode === 'create') {
-                                                await requestService.create(formData);
-                                            } else if (modalMode === 'edit') {
-                                                await requestService.update(selectedRequest.id, formData);
-                                            }
-                                            setShowModal(false);
-                                            fetchRequests();
-                                        } catch (error) {
-                                            showAlert('Error: ' + (error.response?.data?.message || error.message), 'error');
+                                        if (modalMode === 'create') {
+                                            await requestService.create(formData);
+                                        } else if (modalMode === 'edit') {
+                                            await requestService.update(selectedRequest.id, formData);
                                         }
+                                        setShowModal(false);
+                                        fetchRequests();
                                     }}
                                     onCancel={() => setShowModal(false)}
                                 />

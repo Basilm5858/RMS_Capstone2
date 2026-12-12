@@ -100,6 +100,15 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
+        public static string? TrySetInitialPassword(Employee employee, string? rawPassword)
+        {
+            if (string.IsNullOrWhiteSpace(rawPassword) || rawPassword.Length is < 9 or > 128)
+                return "Password must contain 9–128 characters";
+
+            employee.Password = PasswordProtector.Hash(employee, rawPassword);
+            return null;
+        }
+
         /// <summary>
         /// Create new employee (HR only)
         /// </summary>
@@ -135,9 +144,9 @@ namespace RMS_BACKEND.Controllers
                     DepartmentID = request.DepartmentID
                 };
 
-                if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length is < 9 or > 128)
-                    return BadRequest(new { message = "Password must contain 9–128 characters" });
-                employee.Password = request.Password;
+                var passwordError = TrySetInitialPassword(employee, request.Password);
+                if (passwordError is not null)
+                    return BadRequest(new { message = passwordError });
 
                 await using var dbTransaction = await _db.Database.BeginTransactionAsync();
                 var created = await _employeeRepo.CreateAsync(employee);
@@ -193,7 +202,8 @@ namespace RMS_BACKEND.Controllers
 
                 if (request.ManagerId == id)
                     return BadRequest(new { message = "An employee cannot manage themself" });
-                if (request.ManagerId.HasValue &&
+                var isRetainingPreviousManager = request.ManagerId.HasValue && request.ManagerId == previousManagerId;
+                if (request.ManagerId.HasValue && !isRetainingPreviousManager &&
                     !await _db.Employees.AnyAsync(e => e.Id == request.ManagerId && !e.IsDeleted))
                     return BadRequest(new { message = "Manager must be an active employee" });
                 if (request.ManagerId.HasValue && await WouldCreateManagerCycleAsync(id, request.ManagerId.Value))
@@ -251,9 +261,17 @@ namespace RMS_BACKEND.Controllers
         {
             try
             {
+                var employee = await _employeeRepo.GetByIdAsync(id);
+                if (employee == null)
+                    return NotFound(new { message = "Employee not found" });
+
+                var previousManagerId = employee.ManagerId;
+                await using var dbTransaction = await _db.Database.BeginTransactionAsync();
                 var result = await _employeeRepo.DeleteAsync(id);
                 if (!result)
                     return NotFound(new { message = "Employee not found" });
+                await UpdateManagerStatus(previousManagerId);
+                await dbTransaction.CommitAsync();
 
                 return Ok(new { message = "Employee deleted successfully" });
             }
@@ -273,32 +291,35 @@ namespace RMS_BACKEND.Controllers
             try
             {
                 var allEmployees = await _employeeRepo.GetAllAsync();
-                
-                // Get all unique manager IDs
-                var managerIds = allEmployees
+                var activeEmployees = allEmployees.Where(e => !e.IsDeleted).ToList();
+
+                // Only active direct reports determine active manager roles
+                var managerIds = activeEmployees
                     .Where(e => e.ManagerId != null)
                     .Select(e => e.ManagerId!.Value)
-                    .Distinct()
-                    .ToList();
-                
+                    .ToHashSet();
+
                 int updatedCount = 0;
-                
-                // Update each manager
-                foreach (var managerId in managerIds)
+
+                foreach (var employee in activeEmployees)
                 {
-                    var manager = allEmployees.FirstOrDefault(e => e.Id == managerId);
-                    if (manager != null && manager.EmployeeRole != EmployeeRole.Manager)
+                    var expectedRole = managerIds.Contains(employee.Id)
+                        ? EmployeeRole.Manager
+                        : EmployeeRole.Employee;
+                    if (employee.EmployeeRole != expectedRole)
                     {
-                        manager.EmployeeRole = EmployeeRole.Manager;
-                        await _employeeRepo.UpdateAsync(manager);
+                        employee.EmployeeRole = expectedRole;
+                        await _employeeRepo.UpdateAsync(employee);
                         updatedCount++;
                     }
                 }
-                
+
+                var totalActiveManagers = activeEmployees.Count(e => e.EmployeeRole == EmployeeRole.Manager);
+
                 return Ok(new { 
-                    message = $"Successfully updated {updatedCount} employees to Manager role",
+                    message = $"Successfully updated {updatedCount} employee manager roles",
                     updatedCount = updatedCount,
-                    totalManagers = managerIds.Count
+                    totalManagers = totalActiveManagers
                 });
             }
             catch (Exception ex)
@@ -314,8 +335,7 @@ namespace RMS_BACKEND.Controllers
         {
             if (managerId == null) return;
             var manager = await _employeeRepo.GetByIdAsync(managerId.Value);
-            if (manager is null || manager.IsDeleted)
-                throw new ArgumentException("Manager must be an active employee");
+            if (manager is null || manager.IsDeleted) return;
             var hasSubordinates = await _db.Employees.AnyAsync(e => e.ManagerId == managerId.Value && !e.IsDeleted);
             var expectedRole = hasSubordinates ? EmployeeRole.Manager : EmployeeRole.Employee;
             if (manager.EmployeeRole != expectedRole)
