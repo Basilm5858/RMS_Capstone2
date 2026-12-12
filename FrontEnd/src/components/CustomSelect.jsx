@@ -17,6 +17,8 @@ const CustomSelect = ({
 }) => {
     const [isOpen, setIsOpen] = useState(false);
     const isOpenRef = useRef(false);
+    const onBlurRef = useRef(onBlur);
+    const triggerRef = useRef(null);
     const containerRef = useRef(null);
     const isInvalid = Boolean(error);
 
@@ -24,30 +26,36 @@ const CustomSelect = ({
         isOpenRef.current = isOpen;
     }, [isOpen]);
 
+    useEffect(() => {
+        onBlurRef.current = onBlur;
+    }, [onBlur]);
+
     // Close when clicking outside
     useEffect(() => {
         const handleClickOutside = (event) => {
             if (containerRef.current && !containerRef.current.contains(event.target)) {
                 const wasOpen = isOpenRef.current;
+                const hadFocusInside = containerRef.current.contains(document.activeElement);
                 setIsOpen(false);
-                if (wasOpen) {
-                    onBlur?.();
+                if (wasOpen && !hadFocusInside) {
+                    onBlurRef.current?.();
                 }
             }
         };
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, [onBlur]);
+    }, []);
 
     const handleSelect = (optionValue) => {
         onChange(optionValue);
         setIsOpen(false);
+        triggerRef.current?.focus();
     };
 
     const handleContainerBlur = (event) => {
         if (!containerRef.current?.contains(event.relatedTarget)) {
             setIsOpen(false);
-            onBlur?.();
+            onBlurRef.current?.();
         }
     };
 
@@ -75,6 +83,7 @@ const CustomSelect = ({
 
             <div className="custom-select-wrapper">
                 <button
+                    ref={triggerRef}
                     id={id}
                     type="button"
                     disabled={disabled}

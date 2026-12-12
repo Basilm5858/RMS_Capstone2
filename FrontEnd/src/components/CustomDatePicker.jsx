@@ -17,6 +17,8 @@ const CustomDatePicker = ({
     const [isOpen, setIsOpen] = useState(false);
     const [viewSelection, setViewSelection] = useState(null);
     const isOpenRef = useRef(false);
+    const onBlurRef = useRef(onBlur);
+    const triggerRef = useRef(null);
     const parsedValue = value ? parseStrictDateOnly(value) : null;
     const viewDate = viewSelection && viewSelection.value === value
         ? viewSelection.date
@@ -29,18 +31,23 @@ const CustomDatePicker = ({
     }, [isOpen]);
 
     useEffect(() => {
+        onBlurRef.current = onBlur;
+    }, [onBlur]);
+
+    useEffect(() => {
         const handleClickOutside = (event) => {
             if (containerRef.current && !containerRef.current.contains(event.target)) {
                 const wasOpen = isOpenRef.current;
+                const hadFocusInside = containerRef.current.contains(document.activeElement);
                 setIsOpen(false);
-                if (wasOpen) {
-                    onBlur?.();
+                if (wasOpen && !hadFocusInside) {
+                    onBlurRef.current?.();
                 }
             }
         };
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, [onBlur]);
+    }, []);
 
     const daysInMonth = (month, year) => new Date(year, month + 1, 0).getDate();
     const firstDayOfMonth = (month, year) => new Date(year, month, 1).getDay();
@@ -49,12 +56,13 @@ const CustomDatePicker = ({
         const selectedDate = new Date(viewDate.getFullYear(), viewDate.getMonth(), day);
         onChange(formatDateOnly(selectedDate));
         setIsOpen(false);
+        triggerRef.current?.focus();
     };
 
     const handleContainerBlur = (event) => {
         if (!containerRef.current?.contains(event.relatedTarget)) {
             setIsOpen(false);
-            onBlur?.();
+            onBlurRef.current?.();
         }
     };
 
@@ -123,6 +131,7 @@ const CustomDatePicker = ({
 
             <div className="custom-datepicker-wrapper">
                 <button
+                    ref={triggerRef}
                     id={id}
                     type="button"
                     className={`custom-datepicker-trigger ${isOpen ? 'active' : ''} ${isInvalid ? 'invalid' : ''}`.trim()}

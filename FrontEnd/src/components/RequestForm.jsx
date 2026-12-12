@@ -6,6 +6,7 @@ import requestService from '../services/requestService';
 import CustomSelect from './CustomSelect';
 import CustomDatePicker from './CustomDatePicker';
 import FieldError from './FieldError';
+import './RequestForm.css';
 import useEarlyValidation from '../validation/useEarlyValidation';
 import {
     SICK_LEAVE_TYPE_ID,
@@ -33,6 +34,7 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         substituteEmployeeId: request?.substituteEmployeeId || '',
         leaveRationale: request?.leaveRationale || '',
     });
+    const formDataRef = useRef(formData);
 
     const [employees, setEmployees] = useState([]);
     const [loadingEmployees, setLoadingEmployees] = useState(false);
@@ -40,7 +42,9 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
     // Medical documents state
     const [medicalFiles, setMedicalFiles] = useState([]);
+    const medicalFilesRef = useRef(medicalFiles);
     const [existingMedicalDocuments, setExistingMedicalDocuments] = useState([]);
+    const existingMedicalDocumentsRef = useRef(existingMedicalDocuments);
     const [loadingMedicalDocuments, setLoadingMedicalDocuments] = useState(
         mode === 'edit' && request?.transactionTypesID === SICK_LEAVE_TYPE_ID
     );
@@ -60,12 +64,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
     const isSickLeave = parseInt(formData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
 
-    const getValidationContext = (existingCount = existingMedicalDocuments.length) => ({
+    const getValidationContext = (existingCount = existingMedicalDocumentsRef.current.length) => ({
         existingMedicalDocumentsCount: existingCount,
         loadingMedicalDocuments,
     });
 
-    const buildValidationValues = (data = formData, files = medicalFiles) => ({
+    const buildValidationValues = (data = formDataRef.current, files = medicalFilesRef.current) => ({
         ...data,
         medicalDocuments: files,
     });
@@ -78,7 +82,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         if (mode !== 'edit' || !request?.id || request.transactionTypesID !== SICK_LEAVE_TYPE_ID) return;
         let active = true;
         requestService.getMedicalDocuments(request.id)
-            .then((items) => { if (active) setExistingMedicalDocuments(items); })
+            .then((items) => {
+                if (active) {
+                    existingMedicalDocumentsRef.current = items;
+                    setExistingMedicalDocuments(items);
+                }
+            })
             .catch(() => { if (active) showAlert('Could not load existing medical documents', 'error'); })
             .finally(() => { if (active) setLoadingMedicalDocuments(false); });
         return () => { active = false; };
@@ -106,9 +115,10 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         const { name, value } = e.target;
         const normalizedValue = normalizeFieldValue(name, value);
         const nextFormData = {
-            ...formData,
+            ...formDataRef.current,
             [name]: normalizedValue,
         };
+        formDataRef.current = nextFormData;
         setFormData(nextFormData);
         handleFieldChange(name, buildValidationValues(nextFormData), getValidationContext());
     };
@@ -116,16 +126,17 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     const handleCustomChange = (name, value) => {
         const normalizedValue = normalizeFieldValue(name, value);
         const nextFormData = {
-            ...formData,
+            ...formDataRef.current,
             [name]: normalizedValue,
         };
 
-        let nextFiles = medicalFiles;
+        let nextFiles = medicalFilesRef.current;
         if (name === 'transactionTypesID') {
             const nextIsSickLeave = parseInt(normalizedValue, 10) === SICK_LEAVE_TYPE_ID;
-            if (!nextIsSickLeave && medicalFiles.length > 0) {
+            if (!nextIsSickLeave && medicalFilesRef.current.length > 0) {
                 nextFiles = [];
-                setMedicalFiles([]);
+                medicalFilesRef.current = nextFiles;
+                setMedicalFiles(nextFiles);
                 if (fileInputRef.current) {
                     fileInputRef.current.value = '';
                 }
@@ -135,6 +146,7 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
             }
         }
 
+        formDataRef.current = nextFormData;
         setFormData(nextFormData);
         handleFieldChange(name, buildValidationValues(nextFormData, nextFiles), getValidationContext());
     };
@@ -146,20 +158,22 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     // ── Medical File Handlers ──────────────────────────────────────
     const addFiles = (newFiles) => {
         const fileArray = Array.from(newFiles);
-        const existingKeys = new Set(medicalFiles.map((f) => `${f.name}-${f.size}`));
+        const currentFiles = medicalFilesRef.current;
+        const existingKeys = new Set(currentFiles.map((f) => `${f.name}-${f.size}`));
         const unique = fileArray.filter((f) => !existingKeys.has(`${f.name}-${f.size}`));
-        const candidateFiles = [...medicalFiles, ...unique];
+        const candidateFiles = [...currentFiles, ...unique];
 
-        const fileError = validateMedicalFileList(candidateFiles, existingMedicalDocuments.length);
+        const fileError = validateMedicalFileList(candidateFiles, existingMedicalDocumentsRef.current.length);
         if (fileError) {
             setClientError('medicalDocuments', fileError);
             return;
         }
 
+        medicalFilesRef.current = candidateFiles;
         setMedicalFiles(candidateFiles);
         handleFieldChange(
             'medicalDocuments',
-            buildValidationValues(formData, candidateFiles),
+            buildValidationValues(formDataRef.current, candidateFiles),
             getValidationContext()
         );
     };
@@ -173,11 +187,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     };
 
     const handleRemoveFile = (index) => {
-        const nextFiles = medicalFiles.filter((_, i) => i !== index);
+        const nextFiles = medicalFilesRef.current.filter((_, i) => i !== index);
+        medicalFilesRef.current = nextFiles;
         setMedicalFiles(nextFiles);
         handleFieldChange(
             'medicalDocuments',
-            buildValidationValues(formData, nextFiles),
+            buildValidationValues(formDataRef.current, nextFiles),
             getValidationContext()
         );
     };
@@ -223,10 +238,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
         setSubmitting(true);
         try {
+            const currentFormData = formDataRef.current;
+            const currentIsSickLeave = parseInt(currentFormData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
             const submitData = {
-                ...formData,
-                substituteEmployeeId: formData.substituteEmployeeId || null,
-                ...(isSickLeave && { medicalDocuments: medicalFiles }),
+                ...currentFormData,
+                substituteEmployeeId: currentFormData.substituteEmployeeId || null,
+                ...(currentIsSickLeave && { medicalDocuments: medicalFilesRef.current }),
             };
             await onSubmit(submitData);
         } catch (error) {
