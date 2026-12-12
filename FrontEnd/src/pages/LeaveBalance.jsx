@@ -412,14 +412,10 @@ const LeaveBalance = () => {
                             <RequestForm
                                 mode="create"
                                 onSubmit={async (formData) => {
-                                    try {
-                                        await requestService.create(formData);
-                                        setShowRequestModal(false);
-                                        showAlert('Leave request submitted successfully', 'success');
-                                        fetchBalanceData();
-                                    } catch (error) {
-                                        showAlert('Error: ' + (error.response?.data?.message || error.message), 'error');
-                                    }
+                                    await requestService.create(formData);
+                                    setShowRequestModal(false);
+                                    showAlert('Leave request submitted successfully', 'success');
+                                    fetchBalanceData();
                                 }}
                                 onCancel={() => setShowRequestModal(false)}
                             />

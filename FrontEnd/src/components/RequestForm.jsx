@@ -5,8 +5,15 @@ import employeeService from '../services/employeeService';
 import requestService from '../services/requestService';
 import CustomSelect from './CustomSelect';
 import CustomDatePicker from './CustomDatePicker';
-
-const SICK_LEAVE_ID = 1;
+import FieldError from './FieldError';
+import useEarlyValidation from '../validation/useEarlyValidation';
+import {
+    SICK_LEAVE_TYPE_ID,
+    MAX_RATIONALE_LENGTH,
+    leaveRequestValidationSchema,
+    validateMedicalFileList,
+    mapLeaveRequestServerError,
+} from '../validation/leaveRequestValidation';
 
 // Format file size to human-readable
 const formatFileSize = (bytes) => {
@@ -34,18 +41,41 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     // Medical documents state
     const [medicalFiles, setMedicalFiles] = useState([]);
     const [existingMedicalDocuments, setExistingMedicalDocuments] = useState([]);
-    const [loadingMedicalDocuments, setLoadingMedicalDocuments] = useState(mode === 'edit' && request?.transactionTypesID === SICK_LEAVE_ID);
+    const [loadingMedicalDocuments, setLoadingMedicalDocuments] = useState(
+        mode === 'edit' && request?.transactionTypesID === SICK_LEAVE_TYPE_ID
+    );
     const [isDragging, setIsDragging] = useState(false);
     const fileInputRef = useRef(null);
 
-    const isSickLeave = parseInt(formData.transactionTypesID) === SICK_LEAVE_ID;
+    const {
+        formError,
+        handleFieldChange,
+        handleFieldBlur,
+        validateAll,
+        setClientError,
+        clearFields,
+        applyServerError,
+        getFieldAccessibilityProps,
+    } = useEarlyValidation(leaveRequestValidationSchema);
+
+    const isSickLeave = parseInt(formData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
+
+    const getValidationContext = (existingCount = existingMedicalDocuments.length) => ({
+        existingMedicalDocumentsCount: existingCount,
+        loadingMedicalDocuments,
+    });
+
+    const buildValidationValues = (data = formData, files = medicalFiles) => ({
+        ...data,
+        medicalDocuments: files,
+    });
 
     useEffect(() => {
         fetchEmployees();
     }, []);
 
     useEffect(() => {
-        if (mode !== 'edit' || !request?.id || request.transactionTypesID !== SICK_LEAVE_ID) return;
+        if (mode !== 'edit' || !request?.id || request.transactionTypesID !== SICK_LEAVE_TYPE_ID) return;
         let active = true;
         requestService.getMedicalDocuments(request.id)
             .then((items) => { if (active) setExistingMedicalDocuments(items); })
@@ -53,16 +83,6 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
             .finally(() => { if (active) setLoadingMedicalDocuments(false); });
         return () => { active = false; };
     }, [mode, request?.id, request?.transactionTypesID, showAlert]);
-
-    // Clear files when leave type changes away from Sick Leave
-    useEffect(() => {
-        if (!isSickLeave && medicalFiles.length > 0) {
-            setMedicalFiles([]);
-            if (fileInputRef.current) {
-                fileInputRef.current.value = '';
-            }
-        }
-    }, [isSickLeave, medicalFiles.length]);
 
     const fetchEmployees = async () => {
         try {
@@ -76,36 +96,72 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         }
     };
 
+    const normalizeFieldValue = (name, value) => (
+        name === 'transactionTypesID' || name === 'substituteEmployeeId'
+            ? (value ? parseInt(value, 10) : '')
+            : value
+    );
+
     const handleChange = (e) => {
         const { name, value } = e.target;
-        setFormData(prev => ({
-            ...prev,
-            [name]: name === 'transactionTypesID' || name === 'substituteEmployeeId'
-                ? (value ? parseInt(value) : '')
-                : value
-        }));
+        const normalizedValue = normalizeFieldValue(name, value);
+        const nextFormData = {
+            ...formData,
+            [name]: normalizedValue,
+        };
+        setFormData(nextFormData);
+        handleFieldChange(name, buildValidationValues(nextFormData), getValidationContext());
     };
 
     const handleCustomChange = (name, value) => {
-        setFormData(prev => ({
-            ...prev,
-            [name]: name === 'transactionTypesID' || name === 'substituteEmployeeId'
-                ? (value ? parseInt(value) : '')
-                : value
-        }));
+        const normalizedValue = normalizeFieldValue(name, value);
+        const nextFormData = {
+            ...formData,
+            [name]: normalizedValue,
+        };
+
+        let nextFiles = medicalFiles;
+        if (name === 'transactionTypesID') {
+            const nextIsSickLeave = parseInt(normalizedValue, 10) === SICK_LEAVE_TYPE_ID;
+            if (!nextIsSickLeave && medicalFiles.length > 0) {
+                nextFiles = [];
+                setMedicalFiles([]);
+                if (fileInputRef.current) {
+                    fileInputRef.current.value = '';
+                }
+            }
+            if (!nextIsSickLeave) {
+                clearFields(['medicalDocuments']);
+            }
+        }
+
+        setFormData(nextFormData);
+        handleFieldChange(name, buildValidationValues(nextFormData, nextFiles), getValidationContext());
+    };
+
+    const handleBlur = (fieldName) => {
+        handleFieldBlur(fieldName, buildValidationValues(), getValidationContext());
     };
 
     // ── Medical File Handlers ──────────────────────────────────────
     const addFiles = (newFiles) => {
         const fileArray = Array.from(newFiles);
-        if (medicalFiles.length + fileArray.length > 5 || fileArray.some(f => f.size > 10 * 1024 * 1024 || f.size === 0)) {
-            showAlert('Upload up to 5 medical documents, each between 1 byte and 10 MB', 'warning');
+        const existingKeys = new Set(medicalFiles.map((f) => `${f.name}-${f.size}`));
+        const unique = fileArray.filter((f) => !existingKeys.has(`${f.name}-${f.size}`));
+        const candidateFiles = [...medicalFiles, ...unique];
+
+        const fileError = validateMedicalFileList(candidateFiles, existingMedicalDocuments.length);
+        if (fileError) {
+            setClientError('medicalDocuments', fileError);
             return;
         }
-        // Prevent duplicates by name+size
-        const existing = new Set(medicalFiles.map(f => `${f.name}-${f.size}`));
-        const unique = fileArray.filter(f => !existing.has(`${f.name}-${f.size}`));
-        setMedicalFiles(prev => [...prev, ...unique]);
+
+        setMedicalFiles(candidateFiles);
+        handleFieldChange(
+            'medicalDocuments',
+            buildValidationValues(formData, candidateFiles),
+            getValidationContext()
+        );
     };
 
     const handleFileSelect = (e) => {
@@ -117,7 +173,13 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     };
 
     const handleRemoveFile = (index) => {
-        setMedicalFiles(prev => prev.filter((_, i) => i !== index));
+        const nextFiles = medicalFiles.filter((_, i) => i !== index);
+        setMedicalFiles(nextFiles);
+        handleFieldChange(
+            'medicalDocuments',
+            buildValidationValues(formData, nextFiles),
+            getValidationContext()
+        );
     };
 
     const handleDragEnter = (e) => {
@@ -153,44 +215,46 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     const handleSubmit = async (e) => {
         e.preventDefault();
 
-        // Validation
-        if (!formData.startDate || !formData.endDate) {
-            showAlert('Please select both start and end dates', 'warning');
-            return;
-        }
-
-        if (new Date(formData.endDate) < new Date(formData.startDate)) {
-            showAlert('End date must be after start date', 'warning');
-            return;
-        }
-
-        // Sick leave: require medical documents
-        if (isSickLeave && medicalFiles.length === 0 && existingMedicalDocuments.length === 0) {
-            showAlert('Medical documents are required for Sick Leave requests. Please upload at least one file.', 'warning');
+        const validationValues = buildValidationValues();
+        const { isValid } = validateAll(validationValues, getValidationContext());
+        if (!isValid) {
             return;
         }
 
         setSubmitting(true);
         try {
-            // Ensure substituteEmployeeId is a number (0 if not selected)
             const submitData = {
                 ...formData,
                 substituteEmployeeId: formData.substituteEmployeeId || null,
                 ...(isSickLeave && { medicalDocuments: medicalFiles }),
             };
             await onSubmit(submitData);
+        } catch (error) {
+            applyServerError(error, mapLeaveRequestServerError, validationValues);
         } finally {
             setSubmitting(false);
         }
     };
 
+    const leaveTypeA11y = getFieldAccessibilityProps('transactionTypesID', 'request-leave-type-error');
+    const medicalDocsA11y = getFieldAccessibilityProps('medicalDocuments', 'request-medical-documents-error');
+    const startDateA11y = getFieldAccessibilityProps('startDate', 'request-start-date-error');
+    const endDateA11y = getFieldAccessibilityProps('endDate', 'request-end-date-error');
+    const substituteA11y = getFieldAccessibilityProps('substituteEmployeeId', 'request-substitute-error');
+    const rationaleA11y = getFieldAccessibilityProps('leaveRationale', 'leaveRationale-error');
+    const rationaleLength = formData.leaveRationale.length;
+
     return (
-        <form onSubmit={handleSubmit} className="request-form">
+        <form onSubmit={handleSubmit} className="request-form" noValidate>
             <div className="form-group">
-                <label className="label">Leave Type *</label>
+                <label className="label" htmlFor="request-leave-type">Leave Type *</label>
                 <CustomSelect
+                    id="request-leave-type"
                     value={formData.transactionTypesID}
                     onChange={(val) => handleCustomChange('transactionTypesID', val)}
+                    onBlur={() => handleBlur('transactionTypesID')}
+                    error={leaveTypeA11y.error}
+                    ariaDescribedBy={leaveTypeA11y.ariaDescribedBy}
                     options={[
                         { value: 2, label: 'Annual Leave' },
                         { value: 1, label: 'Sick Leave' },
@@ -198,6 +262,7 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                         { value: 5, label: 'Unpaid Leave' }
                     ]}
                 />
+                <FieldError id={leaveTypeA11y.errorId} error={leaveTypeA11y.error} />
             </div>
 
             {/* ── Medical Documents Upload (Sick Leave only) ── */}
@@ -210,12 +275,23 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
                     {/* Drag & Drop Zone */}
                     <div
-                        className={`upload-dropzone ${isDragging ? 'upload-dropzone-active' : ''}`}
+                        role="button"
+                        tabIndex={0}
+                        className={`upload-dropzone ${isDragging ? 'upload-dropzone-active' : ''} ${medicalDocsA11y.ariaInvalid ? 'upload-dropzone-invalid' : ''}`.trim()}
+                        aria-invalid={medicalDocsA11y.ariaInvalid ? 'true' : undefined}
+                        aria-describedby={medicalDocsA11y.ariaDescribedBy}
                         onDragEnter={handleDragEnter}
                         onDragLeave={handleDragLeave}
                         onDragOver={handleDragOver}
                         onDrop={handleDrop}
                         onClick={() => fileInputRef.current?.click()}
+                        onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                fileInputRef.current?.click();
+                            }
+                        }}
+                        onBlur={() => handleBlur('medicalDocuments')}
                     >
                         <input
                             ref={fileInputRef}
@@ -272,12 +348,16 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                         </div>
                     )}
 
-                    {/* Validation hint if no files */}
-                    {medicalFiles.length === 0 && existingMedicalDocuments.length === 0 && (
-                        <div className="upload-required-hint">
-                            <AlertCircle size={13} />
-                            <span>At least one medical document is required for Sick Leave</span>
-                        </div>
+                    {/* Inline validation error or subtle pre-interaction hint */}
+                    {medicalDocsA11y.error ? (
+                        <FieldError id={medicalDocsA11y.errorId} error={medicalDocsA11y.error} />
+                    ) : (
+                        medicalFiles.length === 0 && existingMedicalDocuments.length === 0 && (
+                            <div className="upload-required-hint">
+                                <AlertCircle size={13} aria-hidden="true" />
+                                <span>At least one medical document is required for Sick Leave</span>
+                            </div>
+                        )
                     )}
                 </div>
             )}
@@ -285,26 +365,40 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
             <div className="form-row">
                 <div className="form-group">
                     <CustomDatePicker
+                        id="request-start-date"
                         label="Start Date *"
                         value={formData.startDate}
                         onChange={(val) => handleCustomChange('startDate', val)}
+                        onBlur={() => handleBlur('startDate')}
+                        error={startDateA11y.error}
+                        ariaDescribedBy={startDateA11y.ariaDescribedBy}
                     />
+                    <FieldError id={startDateA11y.errorId} error={startDateA11y.error} />
                 </div>
 
                 <div className="form-group">
                     <CustomDatePicker
+                        id="request-end-date"
                         label="End Date *"
                         value={formData.endDate}
                         onChange={(val) => handleCustomChange('endDate', val)}
+                        onBlur={() => handleBlur('endDate')}
+                        error={endDateA11y.error}
+                        ariaDescribedBy={endDateA11y.ariaDescribedBy}
                     />
+                    <FieldError id={endDateA11y.errorId} error={endDateA11y.error} />
                 </div>
             </div>
 
             <div className="form-group">
-                <label className="label">Substitute Employee (Optional)</label>
+                <label className="label" htmlFor="request-substitute">Substitute Employee (Optional)</label>
                 <CustomSelect
+                    id="request-substitute"
                     value={formData.substituteEmployeeId}
                     onChange={(val) => handleCustomChange('substituteEmployeeId', val)}
+                    onBlur={() => handleBlur('substituteEmployeeId')}
+                    error={substituteA11y.error}
+                    ariaDescribedBy={substituteA11y.ariaDescribedBy}
                     placeholder={loadingEmployees ? "Loading..." : "-- Select Substitute --"}
                     options={[
                         { value: '', label: '-- None --' },
@@ -314,24 +408,43 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                         }))
                     ]}
                 />
+                <FieldError id={substituteA11y.errorId} error={substituteA11y.error} />
                 <small style={{ color: '#6B7280', fontSize: '0.75rem', marginTop: '4px', display: 'block' }}>
                     {loadingEmployees ? 'Loading employees...' : 'Select a colleague (non-manager) to cover your duties'}
                 </small>
             </div>
 
             <div className="form-group">
-                <label htmlFor="leaveRationale" className="label">Reason for Leave *</label>
+                <div className="label-row">
+                    <label htmlFor="leaveRationale" className="label mb-0">Reason for Leave *</label>
+                    <span
+                        className={`char-counter ${rationaleLength > MAX_RATIONALE_LENGTH ? 'char-counter-over' : ''}`.trim()}
+                    >
+                        {rationaleLength}/{MAX_RATIONALE_LENGTH}
+                    </span>
+                </div>
                 <textarea
                     id="leaveRationale"
                     name="leaveRationale"
                     value={formData.leaveRationale}
                     onChange={handleChange}
-                    className="input"
+                    onBlur={() => handleBlur('leaveRationale')}
+                    className={`textarea ${rationaleA11y.ariaInvalid ? 'input-invalid' : ''}`.trim()}
                     rows={4}
                     placeholder="Please provide a reason for your leave request..."
+                    aria-invalid={rationaleA11y.ariaInvalid ? 'true' : undefined}
+                    aria-describedby={rationaleA11y.ariaDescribedBy}
                     required
                 />
+                <FieldError id={rationaleA11y.errorId} error={rationaleA11y.error} />
             </div>
+
+            {formError && (
+                <div className="form-error-banner" role="alert" aria-live="polite">
+                    <AlertCircle size={16} className="form-error-banner-icon" aria-hidden="true" />
+                    <span>{formError}</span>
+                </div>
+            )}
 
             <div className="form-actions">
                 <button
@@ -345,7 +458,7 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                 <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={submitting || loadingMedicalDocuments || (isSickLeave && medicalFiles.length === 0 && existingMedicalDocuments.length === 0)}
+                    disabled={submitting || loadingMedicalDocuments}
                 >
                     {submitting ? 'Submitting...' : (mode === 'create' ? 'Create Request' : 'Update Request')}
                 </button>

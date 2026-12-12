@@ -44,6 +44,20 @@
     box-shadow: 0 0 0 4px rgba(196, 22, 28, 0.1);
 }
 
+.custom-datepicker-trigger.invalid {
+    border-color: #DC2626;
+}
+
+.custom-datepicker-trigger.invalid:hover {
+    border-color: #B91C1C;
+}
+
+.custom-datepicker-trigger.invalid.active,
+.custom-datepicker-trigger.invalid:focus-visible {
+    border-color: #DC2626;
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.12);
+}
+
 .selected-date {
     font-size: 0.9rem;
     font-weight: 600;
@@ -61,6 +75,10 @@
 
 .custom-datepicker-trigger.active .calendar-icon {
     color: var(--color-primary-deep);
+}
+
+.custom-datepicker-trigger.invalid .calendar-icon {
+    color: #DC2626;
 }
 
 /* Calendar Popup */
