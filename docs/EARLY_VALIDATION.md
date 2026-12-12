@@ -93,7 +93,36 @@ Every client-side rule in `FrontEnd/src/validation/leaveRequestValidation.js` mi
 | `substituteEmployeeId` | Optional; if supplied, must be a positive integer (`>= 1`). Active same-department colleague check remains server-side. | `CreateTransactionRequestDto` (`[Range(1, int.MaxValue)]`), `TransactionRequestValidator.cs:L27-L35`. |
 | `leaveRationale` | Required non-whitespace text, length `1..500`. | `CreateTransactionRequestDto` (`[Required(AllowEmptyStrings = false)]`, `[StringLength(500, MinimumLength = 1)]`), `TransactionRequestValidator.cs:L19-L20`. |
 | `medicalDocuments` | Required for Sick Leave (`transactionTypesID === 1`, unless existing docs exist in edit mode); forbidden for non-sick leave; max `5` files; each `1 byte–10 MB`; safe filename `<= 255` chars without control characters; allowed extensions `.pdf`, `.jpg`, `.jpeg`, `.png`, `.doc`, `.docx`. Magic-byte MIME verification remains server-side. | `TransactionService.cs:L141-L147`, `MedicalFileValidator.cs:L10-L67`. |
-| Request-wide checks (server-only) | Not duplicated client-side; mapped to `.form-error-banner` if rejected by the API. | `TransactionRequestValidator.cs:L37-L77` (active request overlap, cross-year available leave balance). |
+| Request-wide checks (server-only) | Not duplicated client-side; mapped to `.form-error-banner` if rejected by the API. | `TransactionRequestValidator.cs:L51-L77` (cross-year available leave balance). |
+| Active request overlap (async preflight + server authority) | Debounced (`300 ms`) read-only check via `POST /api/transactions/check-overlap` whenever both dates are locally valid; renders `"Request overlaps an existing active request"` directly beneath `End Date` before Submit; excludes the current editable request in Edit mode; server overlap rejections on Create/Update also map to `endDate`. | `TransactionRequestValidator.HasActiveOverlapAsync` (`TransactionRequestValidator.cs:L15-L34`), `TransactionService.CheckOverlapAsync` (`TransactionService.cs:L49-L77`), `TransactionsController.CheckOverlap` (`TransactionsController.cs:L24-L42`). |
+
+### Server-Dependent Overlap Checking (Phase 2–5)
+
+Because overlap detection depends on active leave records stored in the database, `RequestForm` pairs local Early Validation with a narrowly scoped, read-only availability endpoint:
+
+#### Availability Endpoint Contract
+
+- **Route:** `POST /api/transactions/check-overlap` (authenticated via `BearerSessionHandler`, `Board` forbidden to match `CreateTransaction`)
+- **Request:**
+  ```json
+  {
+    "startDate": "2026-12-20",
+    "endDate": "2026-12-22",
+    "excludeTransactionId": null
+  }
+  ```
+- **Response (`200 OK`):**
+  ```json
+  {
+    "hasOverlap": true,
+    "message": "Request overlaps an existing active request"
+  }
+  ```
+- **Shared Overlap Semantics:** `TransactionRequestValidator.HasActiveOverlapAsync` is used by **both** `CheckOverlapAsync` and `ValidateAsync`. It checks the authenticated employee's own requests (`User.EmployeeId()`) with active statuses (`Pending = 1`, `PendingHR = 2`, `ApprovedByHR = 3`) using inclusive date-only boundaries (`t.StartDate < end.Date.AddDays(1) && t.EndDate >= start.Date`). Rejected and cancelled requests never trigger overlaps, and adjacent dates (e.g., `Dec 12` followed by `Dec 13`) do not overlap.
+- **Edit-Request Exclusion:** When `excludeTransactionId` is supplied in Edit mode, `TransactionService.CheckOverlapAsync` verifies that the target transaction exists, belongs to the authenticated employee, and is editable (`_stateMachine.CanEdit` — `Pending` only) before excluding it. Another employee's request ID or a non-editable request ID is ignored rather than allowed to bypass overlap checks.
+- **Debouncing, Cancellation, and Stale-Response Protection:** `createOverlapChecker` (`FrontEnd/src/validation/leaveOverlapCheck.js`) debounces date changes (`300 ms`), skips the API whenever local date validation fails (`endDate < startDate`, empty, or out-of-range), aborts in-flight HTTP requests via `AbortController`, and tracks a monotonic request sequence + date-range key so late responses from older selections can never overwrite newer state. If the availability endpoint fails (network/5xx), stale results are cleared without falsely marking the range available or displaying an unconfirmed overlap error.
+- **Final Server Authority:** `POST /api/transactions` and `PUT /api/transactions/{id}` continue to execute `TransactionRequestValidator.ValidateAsync` under an exclusive employee request lock (`sp_getapplock`). If a conflicting request is created concurrently between preflight and submit, the backend still rejects the write and `mapLeaveRequestServerError` maps `"Request overlaps an existing active request"` directly beneath `End Date`.
+- **Reusing This Pattern:** Other forms that require server-backed field validation (such as unique employee codes) can follow the same pattern: a pure debounced checker module (`AbortController` + monotonic sequence counter), `revalidateField` from `useEarlyValidation`, and authoritative server-side revalidation mapped back to the same field via `applyServerError`.
 
 ### Policy Note on Past Leave Dates
 
@@ -210,8 +239,8 @@ const handleSubmit = async (e) => {
 1. **ASP.NET Core `ValidationProblemDetails`** (`HTTP 400` with `response.data.errors`):
    - Keys such as `StartDate`, `EndDate`, `LeaveRationale`, or `$.startDate` are normalized case-insensitively and mapped through `fieldMap` onto the matching frontend field.
 2. **RMS `ApiError.Map` `BadRequest`** (`HTTP 400` with `response.data.message`):
-   - Checked against `messageMatchers` to attach field-specific business errors (such as `"Substitute must be an active colleague in the same department"`) directly under that field.
-   - Request-wide errors that do not belong to a single field (such as `"Insufficient available leave balance"` or `"Request overlaps an existing active request"`) are placed in `formError` and shown in `.form-error-banner`.
+   - Checked against `messageMatchers` to attach field-specific business errors (such as `"Request overlaps an existing active request"` beneath `End Date` or `"Substitute must be an active colleague in the same department"` beneath `Substitute Employee`) directly under the corresponding field.
+   - Request-wide errors that do not belong to a single field (such as `"Insufficient available leave balance"`) are placed in `formError` and shown in `.form-error-banner`.
 
 As soon as the user edits an errored field, `applyFieldChange` clears that field's stale server error and clears `formError`.
 

@@ -6,6 +6,7 @@ import requestService from '../services/requestService';
 import CustomSelect from './CustomSelect';
 import CustomDatePicker from './CustomDatePicker';
 import FieldError from './FieldError';
+import './RequestForm.css';
 import useEarlyValidation from '../validation/useEarlyValidation';
 import {
     SICK_LEAVE_TYPE_ID,
@@ -14,6 +15,11 @@ import {
     validateMedicalFileList,
     mapLeaveRequestServerError,
 } from '../validation/leaveRequestValidation';
+import {
+    DEFAULT_OVERLAP_DEBOUNCE_MS,
+    createInitialOverlapState,
+    createOverlapChecker,
+} from '../validation/leaveOverlapCheck';
 
 // Format file size to human-readable
 const formatFileSize = (bytes) => {
@@ -24,8 +30,15 @@ const formatFileSize = (bytes) => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 };
 
-const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
+const RequestForm = ({
+    mode,
+    request,
+    onSubmit,
+    onCancel,
+    overlapDebounceMs = DEFAULT_OVERLAP_DEBOUNCE_MS,
+}) => {
     const { showAlert } = useNotification();
+    const excludeTransactionId = mode === 'edit' ? (request?.id ?? null) : null;
     const [formData, setFormData] = useState({
         transactionTypesID: request?.transactionTypesID || 2, // Default to Annual Leave
         startDate: request?.startDate?.split('T')[0] || '',
@@ -33,6 +46,7 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         substituteEmployeeId: request?.substituteEmployeeId || '',
         leaveRationale: request?.leaveRationale || '',
     });
+    const formDataRef = useRef(formData);
 
     const [employees, setEmployees] = useState([]);
     const [loadingEmployees, setLoadingEmployees] = useState(false);
@@ -40,18 +54,27 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
     // Medical documents state
     const [medicalFiles, setMedicalFiles] = useState([]);
+    const medicalFilesRef = useRef(medicalFiles);
     const [existingMedicalDocuments, setExistingMedicalDocuments] = useState([]);
+    const existingMedicalDocumentsRef = useRef(existingMedicalDocuments);
     const [loadingMedicalDocuments, setLoadingMedicalDocuments] = useState(
         mode === 'edit' && request?.transactionTypesID === SICK_LEAVE_TYPE_ID
     );
+    const loadingMedicalDocumentsRef = useRef(loadingMedicalDocuments);
     const [isDragging, setIsDragging] = useState(false);
     const fileInputRef = useRef(null);
+
+    // Async overlap availability state
+    const [overlapState, setOverlapState] = useState(createInitialOverlapState);
+    const overlapStateRef = useRef(overlapState);
+    const overlapCheckerRef = useRef(null);
 
     const {
         formError,
         handleFieldChange,
         handleFieldBlur,
         validateAll,
+        revalidateField,
         setClientError,
         clearFields,
         applyServerError,
@@ -60,15 +83,58 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
     const isSickLeave = parseInt(formData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
 
-    const getValidationContext = (existingCount = existingMedicalDocuments.length) => ({
+    const getValidationContext = (
+        existingCount = existingMedicalDocumentsRef.current.length,
+        currentOverlapState = overlapStateRef.current
+    ) => ({
         existingMedicalDocumentsCount: existingCount,
-        loadingMedicalDocuments,
+        loadingMedicalDocuments: loadingMedicalDocumentsRef.current,
+        overlapState: currentOverlapState,
+        excludeTransactionId,
     });
 
-    const buildValidationValues = (data = formData, files = medicalFiles) => ({
+    const buildValidationValues = (data = formDataRef.current, files = medicalFilesRef.current) => ({
         ...data,
         medicalDocuments: files,
     });
+
+    useEffect(() => {
+        loadingMedicalDocumentsRef.current = loadingMedicalDocuments;
+    }, [loadingMedicalDocuments]);
+
+    useEffect(() => {
+        const checker = createOverlapChecker({
+            checkOverlap: (payload, options) => requestService.checkOverlap(payload, options),
+            debounceMs: overlapDebounceMs,
+            onStateChange: (nextOverlapState) => {
+                overlapStateRef.current = nextOverlapState;
+                setOverlapState(nextOverlapState);
+                if (
+                    nextOverlapState.status === 'overlap' ||
+                    nextOverlapState.status === 'available' ||
+                    nextOverlapState.status === 'error'
+                ) {
+                    revalidateField(
+                        'endDate',
+                        buildValidationValues(formDataRef.current, medicalFilesRef.current),
+                        {
+                            existingMedicalDocumentsCount: existingMedicalDocumentsRef.current.length,
+                            loadingMedicalDocuments: loadingMedicalDocumentsRef.current,
+                            overlapState: nextOverlapState,
+                            excludeTransactionId,
+                        }
+                    );
+                }
+            },
+        });
+        overlapCheckerRef.current = checker;
+        return () => {
+            checker.dispose();
+            if (overlapCheckerRef.current === checker) {
+                overlapCheckerRef.current = null;
+            }
+        };
+    }, [excludeTransactionId, overlapDebounceMs, revalidateField]);
 
     useEffect(() => {
         fetchEmployees();
@@ -78,7 +144,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         if (mode !== 'edit' || !request?.id || request.transactionTypesID !== SICK_LEAVE_TYPE_ID) return;
         let active = true;
         requestService.getMedicalDocuments(request.id)
-            .then((items) => { if (active) setExistingMedicalDocuments(items); })
+            .then((items) => {
+                if (active) {
+                    existingMedicalDocumentsRef.current = items;
+                    setExistingMedicalDocuments(items);
+                }
+            })
             .catch(() => { if (active) showAlert('Could not load existing medical documents', 'error'); })
             .finally(() => { if (active) setLoadingMedicalDocuments(false); });
         return () => { active = false; };
@@ -106,9 +177,10 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
         const { name, value } = e.target;
         const normalizedValue = normalizeFieldValue(name, value);
         const nextFormData = {
-            ...formData,
+            ...formDataRef.current,
             [name]: normalizedValue,
         };
+        formDataRef.current = nextFormData;
         setFormData(nextFormData);
         handleFieldChange(name, buildValidationValues(nextFormData), getValidationContext());
     };
@@ -116,16 +188,17 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     const handleCustomChange = (name, value) => {
         const normalizedValue = normalizeFieldValue(name, value);
         const nextFormData = {
-            ...formData,
+            ...formDataRef.current,
             [name]: normalizedValue,
         };
 
-        let nextFiles = medicalFiles;
+        let nextFiles = medicalFilesRef.current;
         if (name === 'transactionTypesID') {
             const nextIsSickLeave = parseInt(normalizedValue, 10) === SICK_LEAVE_TYPE_ID;
-            if (!nextIsSickLeave && medicalFiles.length > 0) {
+            if (!nextIsSickLeave && medicalFilesRef.current.length > 0) {
                 nextFiles = [];
-                setMedicalFiles([]);
+                medicalFilesRef.current = nextFiles;
+                setMedicalFiles(nextFiles);
                 if (fileInputRef.current) {
                     fileInputRef.current.value = '';
                 }
@@ -135,7 +208,26 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
             }
         }
 
+        formDataRef.current = nextFormData;
         setFormData(nextFormData);
+
+        if (name === 'startDate' || name === 'endDate') {
+            const resetOverlap = createInitialOverlapState();
+            overlapStateRef.current = resetOverlap;
+            setOverlapState(resetOverlap);
+            handleFieldChange(
+                name,
+                buildValidationValues(nextFormData, nextFiles),
+                getValidationContext(existingMedicalDocumentsRef.current.length, resetOverlap)
+            );
+            overlapCheckerRef.current?.schedule({
+                startDate: nextFormData.startDate,
+                endDate: nextFormData.endDate,
+                excludeTransactionId,
+            });
+            return;
+        }
+
         handleFieldChange(name, buildValidationValues(nextFormData, nextFiles), getValidationContext());
     };
 
@@ -146,20 +238,22 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     // ── Medical File Handlers ──────────────────────────────────────
     const addFiles = (newFiles) => {
         const fileArray = Array.from(newFiles);
-        const existingKeys = new Set(medicalFiles.map((f) => `${f.name}-${f.size}`));
+        const currentFiles = medicalFilesRef.current;
+        const existingKeys = new Set(currentFiles.map((f) => `${f.name}-${f.size}`));
         const unique = fileArray.filter((f) => !existingKeys.has(`${f.name}-${f.size}`));
-        const candidateFiles = [...medicalFiles, ...unique];
+        const candidateFiles = [...currentFiles, ...unique];
 
-        const fileError = validateMedicalFileList(candidateFiles, existingMedicalDocuments.length);
+        const fileError = validateMedicalFileList(candidateFiles, existingMedicalDocumentsRef.current.length);
         if (fileError) {
             setClientError('medicalDocuments', fileError);
             return;
         }
 
+        medicalFilesRef.current = candidateFiles;
         setMedicalFiles(candidateFiles);
         handleFieldChange(
             'medicalDocuments',
-            buildValidationValues(formData, candidateFiles),
+            buildValidationValues(formDataRef.current, candidateFiles),
             getValidationContext()
         );
     };
@@ -173,11 +267,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     };
 
     const handleRemoveFile = (index) => {
-        const nextFiles = medicalFiles.filter((_, i) => i !== index);
+        const nextFiles = medicalFilesRef.current.filter((_, i) => i !== index);
+        medicalFilesRef.current = nextFiles;
         setMedicalFiles(nextFiles);
         handleFieldChange(
             'medicalDocuments',
-            buildValidationValues(formData, nextFiles),
+            buildValidationValues(formDataRef.current, nextFiles),
             getValidationContext()
         );
     };
@@ -223,10 +318,12 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
         setSubmitting(true);
         try {
+            const currentFormData = formDataRef.current;
+            const currentIsSickLeave = parseInt(currentFormData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
             const submitData = {
-                ...formData,
-                substituteEmployeeId: formData.substituteEmployeeId || null,
-                ...(isSickLeave && { medicalDocuments: medicalFiles }),
+                ...currentFormData,
+                substituteEmployeeId: currentFormData.substituteEmployeeId || null,
+                ...(currentIsSickLeave && { medicalDocuments: medicalFilesRef.current }),
             };
             await onSubmit(submitData);
         } catch (error) {
@@ -387,6 +484,11 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                         ariaDescribedBy={endDateA11y.ariaDescribedBy}
                     />
                     <FieldError id={endDateA11y.errorId} error={endDateA11y.error} />
+                    {!endDateA11y.error && overlapState.status === 'checking' && (
+                        <div className="field-checking-hint" aria-live="polite">
+                            <span>Checking availability...</span>
+                        </div>
+                    )}
                 </div>
             </div>
 

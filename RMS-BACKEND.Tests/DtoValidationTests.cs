@@ -26,6 +26,10 @@ public sealed class DtoValidationTests
         yield return new object[] { new UpdateTransactionFormDto { TransactionTypesID = 1, StartDate = new DateTime(2026, 1, 1), EndDate = new DateTime(2026, 1, 1), LeaveRationale = new string('x', 501) } };
         yield return new object[] { new CreateTransactionFormDto { TransactionTypesID = 1, StartDate = new DateTime(1999, 1, 1), EndDate = new DateTime(1999, 1, 1), LeaveRationale = "reason" } };
         yield return new object[] { new CreateTransactionRequestDto { TransactionTypesID = 1, StartDate = new DateTime(2101, 1, 1), EndDate = new DateTime(2101, 1, 1), LeaveRationale = "reason" } };
+        yield return new object[] { new CheckOverlapRequestDto { StartDate = default, EndDate = new DateTime(2026, 12, 20) } };
+        yield return new object[] { new CheckOverlapRequestDto { StartDate = new DateTime(2026, 12, 20), EndDate = new DateTime(2026, 12, 19) } };
+        yield return new object[] { new CheckOverlapRequestDto { StartDate = new DateTime(1999, 12, 31), EndDate = new DateTime(2026, 12, 20) } };
+        yield return new object[] { new CheckOverlapRequestDto { StartDate = new DateTime(2026, 12, 20), EndDate = new DateTime(2026, 12, 21), ExcludeTransactionId = 0 } };
     }
 
     [Trait("Category", "Validation")]
@@ -60,6 +64,8 @@ public sealed class DtoValidationTests
         Assert.Empty(Validate(new DashboardFilterDto()));
         Assert.Empty(Validate(new DashboardFilterDto { GroupBy = "Department" }));
         Assert.Empty(Validate(new ApproveRejectRequestDto { ResponseMessage = new string('r', 1000) }));
+        Assert.Empty(Validate(new CheckOverlapRequestDto { StartDate = new DateTime(2026, 12, 20), EndDate = new DateTime(2026, 12, 20), ExcludeTransactionId = null }));
+        Assert.Empty(Validate(new CheckOverlapRequestDto { StartDate = new DateTime(2026, 12, 20), EndDate = new DateTime(2026, 12, 22), ExcludeTransactionId = 42 }));
     }
 
     [Trait("Category", "Validation")]

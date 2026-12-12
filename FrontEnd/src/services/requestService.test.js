@@ -109,3 +109,34 @@ test('preserves API errors from transaction requests', async () => {
         apiClient.post = originalPost;
     }
 });
+
+test('checks leave date overlap at the read-only overlap endpoint and forwards AbortSignal', async () => {
+    const originalPost = apiClient.post;
+    const calls = [];
+    apiClient.post = async (...args) => {
+        calls.push(args);
+        return { data: { hasOverlap: true, message: 'Request overlaps an existing active request' } };
+    };
+
+    try {
+        const controller = new AbortController();
+        const result = await requestService.checkOverlap(
+            { startDate: '2026-12-20', endDate: '2026-12-22', excludeTransactionId: 42 },
+            { signal: controller.signal }
+        );
+        assert.deepEqual(result, {
+            hasOverlap: true,
+            message: 'Request overlaps an existing active request',
+        });
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0][0], '/transactions/check-overlap');
+        assert.deepEqual(calls[0][1], {
+            startDate: '2026-12-20',
+            endDate: '2026-12-22',
+            excludeTransactionId: 42,
+        });
+        assert.equal(calls[0][2].signal, controller.signal);
+    } finally {
+        apiClient.post = originalPost;
+    }
+});

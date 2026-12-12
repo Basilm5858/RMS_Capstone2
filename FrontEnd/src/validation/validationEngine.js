@@ -199,6 +199,22 @@ export const applyFormSubmit = (state, schema, values, context = {}) => {
 };
 
 /**
+ * Revalidates a single field (for example, when an async availability check
+ * resolves) without clearing unrelated field errors.
+ */
+export const revalidateFieldState = (state, schema, fieldName, values, context = {}) => {
+    const message = validateField(schema, fieldName, values, context);
+    return {
+        ...state,
+        errors: withFieldError(state.errors, fieldName, message),
+        touched: message
+            ? { ...state.touched, [fieldName]: true }
+            : state.touched,
+        serverErrors: withoutFields(state.serverErrors, [fieldName]),
+    };
+};
+
+/**
  * Sets an explicit client-side error on a single field (for example, when an
  * invalid file selection is rejected before adding it to state).
  */

@@ -6,6 +6,7 @@ import {
     applyFormSubmit,
     applyServerValidationErrors,
     clearFieldsValidation,
+    revalidateFieldState,
     setFieldClientError,
     validateForm,
     getFieldError,
@@ -58,6 +59,13 @@ export const useEarlyValidation = (schema) => {
         [schema]
     );
 
+    const revalidateField = useCallback(
+        (fieldName, values, context = {}) => {
+            setState((prev) => revalidateFieldState(prev, schema, fieldName, values, context));
+        },
+        [schema]
+    );
+
     const setClientError = useCallback((fieldName, message) => {
         setState((prev) => setFieldClientError(prev, fieldName, message));
     }, []);
@@ -99,6 +107,7 @@ export const useEarlyValidation = (schema) => {
         handleFieldChange,
         handleFieldBlur,
         validateAll,
+        revalidateField,
         setClientError,
         clearFields,
         applyServerError,

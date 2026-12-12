@@ -9,6 +9,33 @@ public sealed class TransactionRequestValidator(
     ILeaveBalanceService balances,
     ILeaveCalculationService calculations)
 {
+    public const string OverlapErrorMessage = "Request overlaps an existing active request";
+
+    private static readonly int[] ActiveOverlapStatuses =
+    [
+        TransactionStatus.Pending,
+        TransactionStatus.PendingHR,
+        TransactionStatus.ApprovedByHR
+    ];
+
+    public Task<bool> HasActiveOverlapAsync(
+        int employeeId,
+        DateTime start,
+        DateTime end,
+        int? excludeTransactionId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var startDay = start.Date;
+        var endExclusive = end.Date.AddDays(1);
+        return db.Transactions.AsNoTracking().AnyAsync(t =>
+            t.EmployeeId == employeeId &&
+            t.Id != excludeTransactionId &&
+            ActiveOverlapStatuses.Contains(t.StatusID) &&
+            t.StartDate < endExclusive &&
+            t.EndDate >= startDay,
+            cancellationToken);
+    }
+
     public async Task ValidateAsync(Employee employee, int typeId, DateTime start,
         DateTime end, int? substituteId, string? rationale, int? excludeTransactionId = null)
     {
@@ -35,18 +62,8 @@ public sealed class TransactionRequestValidator(
         }
 
         var startDay = start.Date;
-        var endExclusive = end.Date.AddDays(1);
-        var activeStatuses = new[]
-        {
-            TransactionStatus.Pending,
-            TransactionStatus.PendingHR,
-            TransactionStatus.ApprovedByHR
-        };
-        var overlap = await db.Transactions.AsNoTracking().AnyAsync(t =>
-            t.EmployeeId == employee.Id && t.Id != excludeTransactionId &&
-            activeStatuses.Contains(t.StatusID) &&
-            t.StartDate < endExclusive && t.EndDate >= startDay);
-        if (overlap) throw new ArgumentException("Request overlaps an existing active request");
+        if (await HasActiveOverlapAsync(employee.Id, start, end, excludeTransactionId))
+            throw new ArgumentException(OverlapErrorMessage);
 
         if (type.Sign >= 0) return;
 

@@ -39,6 +39,16 @@ export const requestService = {
         }).then(response => response.data));
     },
 
+    // Check whether a date range overlaps an existing active request (read-only)
+    checkOverlap: async ({ startDate, endDate, excludeTransactionId = null }, { signal } = {}) => {
+        const response = await apiClient.post(
+            '/transactions/check-overlap',
+            { startDate, endDate, excludeTransactionId },
+            signal ? { signal } : undefined
+        );
+        return response.data;
+    },
+
     // Create new request
     create: async (requestData) => {
         const response = await apiClient.post(

@@ -18,6 +18,23 @@ export const MAX_RATIONALE_LENGTH = 500;
 export const MAX_MEDICAL_FILES = 5;
 export const MAX_MEDICAL_FILE_BYTES = 10 * 1024 * 1024;
 export const ALLOWED_MEDICAL_EXTENSIONS = ['.pdf', '.jpg', '.jpeg', '.png', '.doc', '.docx'];
+export const OVERLAP_ERROR_MESSAGE = 'Request overlaps an existing active request';
+
+export const getDateRangeKey = (startDate, endDate, excludeTransactionId = null) =>
+    `${String(startDate || '').trim()}|${String(endDate || '').trim()}|${excludeTransactionId ?? ''}`;
+
+/**
+ * Returns true only when both startDate and endDate are valid calendar dates
+ * within the backend 2000-2100 year range and endDate >= startDate.
+ */
+export const isDateRangeLocallyValid = (startDate, endDate) => {
+    const parsedStart = parseStrictDateOnly(startDate);
+    const parsedEnd = parseStrictDateOnly(endDate);
+    if (!parsedStart || !parsedEnd) return false;
+    if (!isDateInYearRange(parsedStart, BACKEND_MIN_YEAR, BACKEND_MAX_YEAR)) return false;
+    if (!isDateInYearRange(parsedEnd, BACKEND_MIN_YEAR, BACKEND_MAX_YEAR)) return false;
+    return compareDateOnly(parsedEnd, parsedStart) >= 0;
+};
 
 const hasControlCharacters = (text) => {
     for (let i = 0; i < text.length; i += 1) {
@@ -112,7 +129,7 @@ export const leaveRequestValidationSchema = {
 
         endDate: {
             dependents: ['startDate'],
-            validate: (value, values) => {
+            validate: (value, values, context = {}) => {
                 if (value === null || value === undefined || String(value).trim() === '') {
                     return 'End date is required.';
                 }
@@ -126,6 +143,17 @@ export const leaveRequestValidationSchema = {
                 const parsedStart = parseStrictDateOnly(values?.startDate);
                 if (parsedStart && compareDateOnly(parsedEnd, parsedStart) < 0) {
                     return 'End date must be on or after start date.';
+                }
+                const overlapState = context?.overlapState;
+                if (
+                    overlapState?.status === 'overlap' &&
+                    overlapState.rangeKey === getDateRangeKey(
+                        values?.startDate,
+                        value,
+                        context?.excludeTransactionId ?? null
+                    )
+                ) {
+                    return overlapState.message || OVERLAP_ERROR_MESSAGE;
                 }
                 return null;
             },
@@ -188,6 +216,10 @@ const LEAVE_REQUEST_BACKEND_FIELD_MAP = {
 };
 
 const LEAVE_REQUEST_MESSAGE_MATCHERS = [
+    {
+        match: /request overlaps an existing active request/i,
+        field: 'endDate',
+    },
     {
         match: /end date must be on or after start date/i,
         field: 'endDate',

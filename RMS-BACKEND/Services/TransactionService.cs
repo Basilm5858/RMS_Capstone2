@@ -8,6 +8,7 @@ namespace RMS_BACKEND.Services
 {
     public interface ITransactionService
     {
+        Task<CheckOverlapResponseDto> CheckOverlapAsync(int employeeId, CheckOverlapRequestDto request, CancellationToken cancellationToken = default);
         Task<TransactionResponseDto> CreateTransactionAsync(int employeeId, CreateTransactionRequestDto request, IReadOnlyList<MedicalDocumentInput>? documents = null);
         Task<TransactionResponseDto> UpdateTransactionAsync(int employeeId, UpdateTransactionRequestDto request, IReadOnlyList<MedicalDocumentInput>? documents = null);
         Task<TransactionResponseDto> CancelTransactionAsync(int employeeId, int transactionId);
@@ -43,6 +44,40 @@ namespace RMS_BACKEND.Services
             _calculationService = calculationService;
             _validator = validator;
             _db = db;
+        }
+
+        public async Task<CheckOverlapResponseDto> CheckOverlapAsync(
+            int employeeId,
+            CheckOverlapRequestDto request,
+            CancellationToken cancellationToken = default)
+        {
+            if (request.StartDate == default || request.EndDate == default || request.EndDate.Date < request.StartDate.Date)
+                throw new ArgumentException("End date must be on or after start date");
+            if (request.StartDate.Date.Year < 2000 || request.EndDate.Date.Year > 2100)
+                throw new ArgumentException("Request dates are outside the supported range");
+
+            int? verifiedExcludeId = null;
+            if (request.ExcludeTransactionId.HasValue)
+            {
+                var target = await _db.Transactions.AsNoTracking()
+                    .Select(t => new { t.Id, t.EmployeeId, t.StatusID })
+                    .FirstOrDefaultAsync(t => t.Id == request.ExcludeTransactionId.Value, cancellationToken);
+                if (target is not null && _stateMachine.CanEdit(target.StatusID, employeeId, target.EmployeeId))
+                    verifiedExcludeId = target.Id;
+            }
+
+            var hasOverlap = await _validator.HasActiveOverlapAsync(
+                employeeId,
+                request.StartDate,
+                request.EndDate,
+                verifiedExcludeId,
+                cancellationToken);
+
+            return new CheckOverlapResponseDto
+            {
+                HasOverlap = hasOverlap,
+                Message = hasOverlap ? TransactionRequestValidator.OverlapErrorMessage : null
+            };
         }
 
         public async Task<TransactionResponseDto> CreateTransactionAsync(int employeeId, CreateTransactionRequestDto request, IReadOnlyList<MedicalDocumentInput>? documents = null)
