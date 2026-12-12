@@ -302,8 +302,8 @@ test('13. server-side validation errors map onto the appropriate fields or inlin
         response: { status: 400, data: { message: 'Request overlaps an existing active request' } },
     }, validPayload);
     assert.deepEqual(overlapMapped, {
-        fieldErrors: {},
-        formError: 'Request overlaps an existing active request',
+        fieldErrors: { endDate: 'Request overlaps an existing active request' },
+        formError: null,
     });
 });
 

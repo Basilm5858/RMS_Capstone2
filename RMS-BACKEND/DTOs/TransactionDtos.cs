@@ -99,6 +99,24 @@ namespace RMS_BACKEND.DTOs
         public int TransactionId { get; set; }
     }
 
+    public class CheckOverlapRequestDto : IValidatableObject
+    {
+        public DateTime StartDate { get; set; }
+        public DateTime EndDate { get; set; }
+
+        [Range(1, int.MaxValue)]
+        public int? ExcludeTransactionId { get; set; }
+
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+            TransactionRequestValidation.Validate(StartDate, EndDate);
+    }
+
+    public sealed class CheckOverlapResponseDto
+    {
+        public bool HasOverlap { get; init; }
+        public string? Message { get; init; }
+    }
+
     internal static class TransactionRequestValidation
     {
         public static IEnumerable<ValidationResult> Validate(DateTime start, DateTime end)

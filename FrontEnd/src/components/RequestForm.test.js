@@ -17,7 +17,9 @@ let FieldError;
 let RequestForm;
 let NotificationProvider;
 let employeeService;
+let requestService;
 let originalGetSubstitutes;
+let originalCheckOverlap;
 
 const activeRoots = [];
 
@@ -140,14 +142,18 @@ before(async () => {
     RequestForm = (await viteServer.ssrLoadModule('/src/components/RequestForm.jsx')).default;
     NotificationProvider = (await viteServer.ssrLoadModule('/src/context/NotificationContext.jsx')).NotificationProvider;
     employeeService = (await viteServer.ssrLoadModule('/src/services/employeeService.js')).default;
+    requestService = (await viteServer.ssrLoadModule('/src/services/requestService.js')).default;
 
     originalGetSubstitutes = employeeService.getSubstitutes;
+    originalCheckOverlap = requestService.checkOverlap;
     employeeService.getSubstitutes = async () => [
         { id: 102, name: 'Sara Hassan' },
     ];
+    requestService.checkOverlap = async () => ({ hasOverlap: false, message: null });
 });
 
 afterEach(async () => {
+    requestService.checkOverlap = async () => ({ hasOverlap: false, message: null });
     while (activeRoots.length > 0) {
         const { root, container } = activeRoots.pop();
         await act(async () => {
@@ -161,6 +167,9 @@ after(async () => {
     if (employeeService && originalGetSubstitutes) {
         employeeService.getSubstitutes = originalGetSubstitutes;
     }
+    if (requestService && originalCheckOverlap) {
+        requestService.checkOverlap = originalCheckOverlap;
+    }
     if (viteServer) {
         await viteServer.close();
     }
@@ -168,6 +177,12 @@ after(async () => {
         await domWindow.happyDOM.close();
     }
 });
+
+const flushAsync = async (ms = 35) => {
+    await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+    });
+};
 
 const renderRequestForm = async (props = {}) => {
     const onSubmit = props.onSubmit || (async () => {});
@@ -178,6 +193,7 @@ const renderRequestForm = async (props = {}) => {
             null,
             React.createElement(RequestForm, {
                 mode: 'create',
+                overlapDebounceMs: 10,
                 onSubmit,
                 onCancel,
                 ...props,
@@ -352,4 +368,153 @@ test('Scenario E: field-specific backend validation error renders beneath the ma
     // Editing Start Date clears the stale server error immediately.
     await selectCalendarDate(container, '#request-start-date', '2026-12-20');
     assert.equal(container.querySelector('#request-start-date-error'), null);
+});
+
+test('Overlap: selecting overlapping Start/End dates displays error beneath End Date before Submit, blocks Create, and clears on non-overlapping range while preserving unrelated errors', async () => {
+    const overlapCalls = [];
+    let submitCalls = 0;
+
+    requestService.checkOverlap = async (payload) => {
+        overlapCalls.push(payload);
+        const overlaps = payload.startDate <= '2026-12-22' && payload.endDate >= '2026-12-20';
+        return {
+            hasOverlap: overlaps,
+            message: overlaps ? 'Request overlaps an existing active request' : null,
+        };
+    };
+
+    const { container } = await renderRequestForm({
+        onSubmit: async () => {
+            submitCalls += 1;
+        },
+    });
+
+    // Trigger an unrelated Reason blur error first to verify it is preserved.
+    await blurElement(container.querySelector('#leaveRationale'));
+    assert.equal(
+        container.querySelector('#leaveRationale-error')?.textContent,
+        'A reason of at most 500 characters is required.'
+    );
+
+    // Invalid local range (End < Start) must NOT call availability API.
+    await selectCalendarDate(container, '#request-start-date', '2026-12-21');
+    await selectCalendarDate(container, '#request-end-date', '2026-12-19');
+    await flushAsync(35);
+    assert.equal(overlapCalls.length, 0);
+    assert.equal(
+        container.querySelector('#request-end-date-error')?.textContent,
+        'End date must be on or after start date.'
+    );
+
+    // Selecting End Date = 2026-12-22 triggers automatic check -> shows overlap error under End Date before Submit!
+    await selectCalendarDate(container, '#request-end-date', '2026-12-22');
+    await flushAsync(40);
+
+    assert.equal(overlapCalls.length, 1);
+    assert.deepEqual(overlapCalls[0], {
+        startDate: '2026-12-21',
+        endDate: '2026-12-22',
+        excludeTransactionId: null,
+    });
+
+    const endTrigger = container.querySelector('#request-end-date');
+    const endError = endTrigger.closest('.form-group').querySelector('#request-end-date-error');
+    assert.ok(endError, 'Overlap error must render directly below End Date');
+    assert.equal(endError.textContent, 'Request overlaps an existing active request');
+    assert.equal(endTrigger.classList.contains('invalid'), true);
+    assert.equal(endTrigger.getAttribute('aria-invalid'), 'true');
+    assert.equal(endTrigger.getAttribute('aria-describedby'), 'request-end-date-error');
+    assert.equal(container.querySelector('.form-error-banner'), null, 'must not render overlap in global banner');
+
+    // Fill a valid reason and click Submit while overlap is confirmed -> Create API must NOT be called.
+    await setTextareaValue(container.querySelector('#leaveRationale'), 'Winter break');
+    await clickElement(container.querySelector('button[type="submit"]'));
+    assert.equal(submitCalls, 0);
+    assert.equal(
+        container.querySelector('#request-end-date-error')?.textContent,
+        'Request overlaps an existing active request'
+    );
+
+    // Trigger unrelated Reason error again, then change Start/End Date to a non-overlapping range.
+    await setTextareaValue(container.querySelector('#leaveRationale'), '');
+    await selectCalendarDate(container, '#request-start-date', '2026-12-26');
+    await selectCalendarDate(container, '#request-end-date', '2026-12-27');
+    await flushAsync(40);
+
+    assert.equal(container.querySelector('#request-end-date-error'), null, 'overlap error must clear automatically');
+    assert.equal(endTrigger.classList.contains('invalid'), false);
+    assert.equal(
+        container.querySelector('#leaveRationale-error')?.textContent,
+        'A reason of at most 500 characters is required.',
+        'unrelated field errors must be preserved when overlap clears'
+    );
+});
+
+test('Overlap: Edit mode passes excludeTransactionId and server-side overlap errors map directly beneath End Date', async () => {
+    const overlapCalls = [];
+    requestService.checkOverlap = async (payload) => {
+        overlapCalls.push(payload);
+        return { hasOverlap: false, message: null };
+    };
+
+    const { container } = await renderRequestForm({
+        mode: 'edit',
+        request: {
+            id: 42,
+            transactionTypesID: 2,
+            startDate: '2026-12-20T00:00:00',
+            endDate: '2026-12-21T00:00:00',
+            leaveRationale: 'Existing pending leave',
+        },
+        onSubmit: async () => {
+            throw {
+                response: {
+                    status: 400,
+                    data: { message: 'Request overlaps an existing active request' },
+                },
+            };
+        },
+    });
+
+    // Changing Start Date in edit mode triggers overlap check excluding transaction 42.
+    await selectCalendarDate(container, '#request-start-date', '2026-12-19');
+    await flushAsync(40);
+
+    assert.equal(overlapCalls.length, 1);
+    assert.deepEqual(overlapCalls[0], {
+        startDate: '2026-12-19',
+        endDate: '2026-12-21',
+        excludeTransactionId: 42,
+    });
+    assert.equal(container.querySelector('#request-end-date-error'), null);
+
+    // If a race occurs and server rejects on Submit with overlap, it maps directly beneath End Date (not form banner).
+    await clickElement(container.querySelector('button[type="submit"]'));
+    assert.equal(
+        container.querySelector('#request-end-date-error')?.textContent,
+        'Request overlaps an existing active request'
+    );
+    assert.equal(container.querySelector('.form-error-banner'), null);
+});
+
+test('Overlap: endpoint failure does not show a false overlap error and allows authoritative Submit', async () => {
+    let submitCalls = 0;
+    requestService.checkOverlap = async () => {
+        throw new Error('Temporary network outage');
+    };
+
+    const { container } = await renderRequestForm({
+        onSubmit: async () => {
+            submitCalls += 1;
+        },
+    });
+
+    await selectCalendarDate(container, '#request-start-date', '2026-12-20');
+    await selectCalendarDate(container, '#request-end-date', '2026-12-21');
+    await setTextareaValue(container.querySelector('#leaveRationale'), 'Planned trip');
+    await flushAsync(40);
+
+    assert.equal(container.querySelector('#request-end-date-error'), null);
+    await clickElement(container.querySelector('button[type="submit"]'));
+    assert.equal(submitCalls, 1);
 });

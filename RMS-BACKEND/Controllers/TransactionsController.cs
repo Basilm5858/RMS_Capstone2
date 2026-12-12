@@ -22,6 +22,27 @@ namespace RMS_BACKEND.Controllers
         }
 
         /// <summary>
+        /// Check whether a leave date range overlaps an existing active request for the current employee
+        /// </summary>
+        [HttpPost("check-overlap")]
+        [Consumes("application/json")]
+        public async Task<ActionResult<CheckOverlapResponseDto>> CheckOverlap(
+            [FromBody] CheckOverlapRequestDto request,
+            CancellationToken cancellationToken)
+        {
+            if (User.IsInRole("Board")) return Forbid();
+            try
+            {
+                var result = await _transactionService.CheckOverlapAsync(User.EmployeeId(), request, cancellationToken);
+                return Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return ApiError.Map(this, ex);
+            }
+        }
+
+        /// <summary>
         /// Create a new leave request
         /// </summary>
         [HttpPost]

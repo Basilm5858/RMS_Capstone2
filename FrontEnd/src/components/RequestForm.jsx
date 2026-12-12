@@ -15,6 +15,11 @@ import {
     validateMedicalFileList,
     mapLeaveRequestServerError,
 } from '../validation/leaveRequestValidation';
+import {
+    DEFAULT_OVERLAP_DEBOUNCE_MS,
+    createInitialOverlapState,
+    createOverlapChecker,
+} from '../validation/leaveOverlapCheck';
 
 // Format file size to human-readable
 const formatFileSize = (bytes) => {
@@ -25,8 +30,15 @@ const formatFileSize = (bytes) => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 };
 
-const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
+const RequestForm = ({
+    mode,
+    request,
+    onSubmit,
+    onCancel,
+    overlapDebounceMs = DEFAULT_OVERLAP_DEBOUNCE_MS,
+}) => {
     const { showAlert } = useNotification();
+    const excludeTransactionId = mode === 'edit' ? (request?.id ?? null) : null;
     const [formData, setFormData] = useState({
         transactionTypesID: request?.transactionTypesID || 2, // Default to Annual Leave
         startDate: request?.startDate?.split('T')[0] || '',
@@ -48,14 +60,21 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
     const [loadingMedicalDocuments, setLoadingMedicalDocuments] = useState(
         mode === 'edit' && request?.transactionTypesID === SICK_LEAVE_TYPE_ID
     );
+    const loadingMedicalDocumentsRef = useRef(loadingMedicalDocuments);
     const [isDragging, setIsDragging] = useState(false);
     const fileInputRef = useRef(null);
+
+    // Async overlap availability state
+    const [overlapState, setOverlapState] = useState(createInitialOverlapState);
+    const overlapStateRef = useRef(overlapState);
+    const overlapCheckerRef = useRef(null);
 
     const {
         formError,
         handleFieldChange,
         handleFieldBlur,
         validateAll,
+        revalidateField,
         setClientError,
         clearFields,
         applyServerError,
@@ -64,15 +83,58 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
     const isSickLeave = parseInt(formData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
 
-    const getValidationContext = (existingCount = existingMedicalDocumentsRef.current.length) => ({
+    const getValidationContext = (
+        existingCount = existingMedicalDocumentsRef.current.length,
+        currentOverlapState = overlapStateRef.current
+    ) => ({
         existingMedicalDocumentsCount: existingCount,
-        loadingMedicalDocuments,
+        loadingMedicalDocuments: loadingMedicalDocumentsRef.current,
+        overlapState: currentOverlapState,
+        excludeTransactionId,
     });
 
     const buildValidationValues = (data = formDataRef.current, files = medicalFilesRef.current) => ({
         ...data,
         medicalDocuments: files,
     });
+
+    useEffect(() => {
+        loadingMedicalDocumentsRef.current = loadingMedicalDocuments;
+    }, [loadingMedicalDocuments]);
+
+    useEffect(() => {
+        const checker = createOverlapChecker({
+            checkOverlap: (payload, options) => requestService.checkOverlap(payload, options),
+            debounceMs: overlapDebounceMs,
+            onStateChange: (nextOverlapState) => {
+                overlapStateRef.current = nextOverlapState;
+                setOverlapState(nextOverlapState);
+                if (
+                    nextOverlapState.status === 'overlap' ||
+                    nextOverlapState.status === 'available' ||
+                    nextOverlapState.status === 'error'
+                ) {
+                    revalidateField(
+                        'endDate',
+                        buildValidationValues(formDataRef.current, medicalFilesRef.current),
+                        {
+                            existingMedicalDocumentsCount: existingMedicalDocumentsRef.current.length,
+                            loadingMedicalDocuments: loadingMedicalDocumentsRef.current,
+                            overlapState: nextOverlapState,
+                            excludeTransactionId,
+                        }
+                    );
+                }
+            },
+        });
+        overlapCheckerRef.current = checker;
+        return () => {
+            checker.dispose();
+            if (overlapCheckerRef.current === checker) {
+                overlapCheckerRef.current = null;
+            }
+        };
+    }, [excludeTransactionId, overlapDebounceMs, revalidateField]);
 
     useEffect(() => {
         fetchEmployees();
@@ -148,6 +210,24 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
 
         formDataRef.current = nextFormData;
         setFormData(nextFormData);
+
+        if (name === 'startDate' || name === 'endDate') {
+            const resetOverlap = createInitialOverlapState();
+            overlapStateRef.current = resetOverlap;
+            setOverlapState(resetOverlap);
+            handleFieldChange(
+                name,
+                buildValidationValues(nextFormData, nextFiles),
+                getValidationContext(existingMedicalDocumentsRef.current.length, resetOverlap)
+            );
+            overlapCheckerRef.current?.schedule({
+                startDate: nextFormData.startDate,
+                endDate: nextFormData.endDate,
+                excludeTransactionId,
+            });
+            return;
+        }
+
         handleFieldChange(name, buildValidationValues(nextFormData, nextFiles), getValidationContext());
     };
 
@@ -404,6 +484,11 @@ const RequestForm = ({ mode, request, onSubmit, onCancel }) => {
                         ariaDescribedBy={endDateA11y.ariaDescribedBy}
                     />
                     <FieldError id={endDateA11y.errorId} error={endDateA11y.error} />
+                    {!endDateA11y.error && overlapState.status === 'checking' && (
+                        <div className="field-checking-hint" aria-live="polite">
+                            <span>Checking availability...</span>
+                        </div>
+                    )}
                 </div>
             </div>
 
