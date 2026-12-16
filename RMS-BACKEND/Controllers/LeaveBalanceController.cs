@@ -12,17 +12,19 @@ namespace RMS_BACKEND.Controllers
     public class LeaveBalanceController : ControllerBase
     {
         private readonly ILeaveBalanceService _leaveBalanceService;
+        private readonly ILeaveBalanceAlertService _alertService;
         private readonly IEmployeeRepository _employees;
 
-        public LeaveBalanceController(ILeaveBalanceService leaveBalanceService, IEmployeeRepository employees)
+        public LeaveBalanceController(
+            ILeaveBalanceService leaveBalanceService,
+            ILeaveBalanceAlertService alertService,
+            IEmployeeRepository employees)
         {
             _leaveBalanceService = leaveBalanceService;
+            _alertService = alertService;
             _employees = employees;
         }
 
-        /// <summary>
-        /// Get leave balance for a specific employee
-        /// </summary>
         [HttpGet("{employeeId}")]
         public async Task<ActionResult<LeaveBalanceDto>> GetLeaveBalance(
             int employeeId,
@@ -45,9 +47,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get my leave balance (Employee)
-        /// </summary>
         [HttpGet("my-balance")]
         public async Task<ActionResult<LeaveBalanceDto>> GetMyLeaveBalance(
             [FromQuery] DateTime? asOfDate = null)
@@ -63,9 +62,63 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get leave balances for my team (Manager)
-        /// </summary>
+        [HttpGet("my-alerts")]
+        public async Task<ActionResult<LeaveBalanceAlertsResponseDto>> GetMyBalanceAlerts(
+            [FromQuery] DateTime? asOfDate = null)
+        {
+            try
+            {
+                var result = await _alertService.GetMyAlertsAsync(User.EmployeeId(), asOfDate);
+                return Ok(result);
+            }
+            catch (Exception ex)
+            {
+                return ApiError.Map(this, ex);
+            }
+        }
+
+        [HttpGet("alerts")]
+        [Authorize(Roles = "HR,Board")]
+        public async Task<ActionResult<LeaveBalanceAlertsResponseDto>> GetHrBalanceAlerts(
+            [FromQuery] string? alertLevel = null,
+            [FromQuery] DateTime? asOfDate = null)
+        {
+            try
+            {
+                var result = await _alertService.GetHrAlertsAsync(User.EmployeeId(), User.RmsRole(), alertLevel, asOfDate);
+                return Ok(result);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return Forbid();
+            }
+            catch (Exception ex)
+            {
+                return ApiError.Map(this, ex);
+            }
+        }
+
+        [HttpGet("alert-thresholds")]
+        [Authorize(Roles = "HR,Board")]
+        public ActionResult<AlertThresholdsDto> GetAlertThresholds()
+        {
+            return Ok(_alertService.GetThresholds());
+        }
+
+        [HttpPut("alert-thresholds")]
+        [Authorize(Roles = "HR,Board")]
+        public ActionResult<AlertThresholdsDto> UpdateAlertThresholds([FromBody] AlertThresholdsDto thresholds)
+        {
+            try
+            {
+                return Ok(_alertService.UpdateThresholds(thresholds));
+            }
+            catch (Exception ex)
+            {
+                return ApiError.Map(this, ex);
+            }
+        }
+
         [HttpGet("team-balances")]
         [Authorize(Roles = "Manager")]
         public async Task<ActionResult<List<LeaveBalanceDto>>> GetTeamLeaveBalances(
@@ -82,9 +135,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get leave balances for a department (HR/Board)
-        /// </summary>
         [HttpGet("department/{departmentId}")]
         [Authorize(Roles = "HR,Board")]
         public async Task<ActionResult<List<LeaveBalanceDto>>> GetDepartmentLeaveBalances(
@@ -102,9 +152,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get all leave balances (HR/Board)
-        /// </summary>
         [HttpGet("all")]
         [Authorize(Roles = "HR,Board")]
         public async Task<ActionResult<List<LeaveBalanceDto>>> GetAllLeaveBalances(
