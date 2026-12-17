@@ -4,6 +4,67 @@ import './CustomDatePicker.css';
 import { formatDateOnly, parseDateOnly } from '../utils/dateOnly';
 import { parseStrictDateOnly } from '../validation/dateValidation';
 
+const MONTH_NAMES = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+const DEFAULT_MIN_YEAR = 1950;
+const DEFAULT_MAX_YEAR = 2100;
+const POPUP_ESTIMATED_HEIGHT = 290;
+
+const shouldOpenUpward = (triggerEl) => {
+    if (!triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') {
+        return false;
+    }
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    let containerTop = 0;
+    let containerBottom = typeof window !== 'undefined' ? window.innerHeight : 800;
+
+    let parent = triggerEl.parentElement;
+    while (parent && parent !== document.body && parent !== document.documentElement) {
+        const style = typeof window !== 'undefined' && window.getComputedStyle
+            ? window.getComputedStyle(parent)
+            : null;
+        const overflowY = style?.overflowY;
+        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'hidden') {
+            const parentRect = parent.getBoundingClientRect();
+            containerTop = Math.max(containerTop, parentRect.top);
+            containerBottom = Math.min(containerBottom, parentRect.bottom);
+            break;
+        }
+        parent = parent.parentElement;
+    }
+
+    const spaceBelow = containerBottom - triggerRect.bottom;
+    const spaceAbove = triggerRect.top - containerTop;
+
+    return spaceBelow < POPUP_ESTIMATED_HEIGHT && spaceAbove > spaceBelow;
+};
+
+const buildYearOptions = (minYear, maxYear, includedYears) => {
+    const currentYear = new Date().getFullYear();
+    const baseMin = Number.isInteger(minYear) ? minYear : DEFAULT_MIN_YEAR;
+    const baseMax = Number.isInteger(maxYear) ? maxYear : Math.max(DEFAULT_MAX_YEAR, currentYear + 10);
+
+    let startYear = Math.min(baseMin, baseMax);
+    let endYear = Math.max(baseMin, baseMax);
+
+    for (const year of includedYears) {
+        if (Number.isInteger(year)) {
+            if (year < startYear) startYear = year;
+            if (year > endYear) endYear = year;
+        }
+    }
+
+    const years = [];
+    for (let y = startYear; y <= endYear; y += 1) {
+        years.push(y);
+    }
+    return years;
+};
+
 const CustomDatePicker = ({
     value,
     onChange,
@@ -13,22 +74,32 @@ const CustomDatePicker = ({
     id,
     error,
     ariaDescribedBy,
+    disabled = false,
+    minYear,
+    maxYear,
 }) => {
     const [isOpen, setIsOpen] = useState(false);
+    const [openUpward, setOpenUpward] = useState(false);
     const [viewSelection, setViewSelection] = useState(null);
     const isOpenRef = useRef(false);
     const onBlurRef = useRef(onBlur);
     const triggerRef = useRef(null);
+    const containerRef = useRef(null);
+
     const parsedValue = value ? parseStrictDateOnly(value) : null;
     const viewDate = viewSelection && viewSelection.value === value
         ? viewSelection.date
         : (parsedValue ? parseDateOnly(value) : new Date());
-    const containerRef = useRef(null);
+    const viewMonth = viewDate.getMonth();
+    const viewYear = viewDate.getFullYear();
     const isInvalid = Boolean(error);
+    const popupVisible = isOpen && !disabled;
+
+    const yearOptions = buildYearOptions(minYear, maxYear, [viewYear, parsedValue?.year]);
 
     useEffect(() => {
-        isOpenRef.current = isOpen;
-    }, [isOpen]);
+        isOpenRef.current = popupVisible;
+    }, [popupVisible]);
 
     useEffect(() => {
         onBlurRef.current = onBlur;
@@ -53,7 +124,8 @@ const CustomDatePicker = ({
     const firstDayOfMonth = (month, year) => new Date(year, month, 1).getDay();
 
     const handleDateSelect = (day) => {
-        const selectedDate = new Date(viewDate.getFullYear(), viewDate.getMonth(), day);
+        if (disabled) return;
+        const selectedDate = new Date(viewYear, viewMonth, day);
         onChange(formatDateOnly(selectedDate));
         setIsOpen(false);
         triggerRef.current?.focus();
@@ -62,49 +134,59 @@ const CustomDatePicker = ({
     const handleContainerBlur = (event) => {
         if (!containerRef.current?.contains(event.relatedTarget)) {
             setIsOpen(false);
-            onBlurRef.current?.();
+            if (!disabled) {
+                onBlurRef.current?.();
+            }
         }
     };
 
     const changeMonth = (offset) => {
-        setViewSelection({ value, date: new Date(viewDate.getFullYear(), viewDate.getMonth() + offset, 1) });
+        if (disabled) return;
+        setViewSelection({ value, date: new Date(viewYear, viewMonth + offset, 1) });
     };
 
-    const monthNames = ["January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December"];
+    const handleMonthChange = (nextMonth) => {
+        if (disabled || !Number.isInteger(nextMonth) || nextMonth < 0 || nextMonth > 11) return;
+        setViewSelection({ value, date: new Date(viewYear, nextMonth, 1) });
+    };
+
+    const handleYearChange = (nextYear) => {
+        if (disabled || !Number.isInteger(nextYear)) return;
+        setViewSelection({ value, date: new Date(nextYear, viewMonth, 1) });
+    };
 
     const renderCalendar = () => {
-        const month = viewDate.getMonth();
-        const year = viewDate.getFullYear();
-        const days = daysInMonth(month, year);
-        const firstDay = firstDayOfMonth(month, year);
-        const calendarDays = [];
+        const days = daysInMonth(viewMonth, viewYear);
+        const firstDay = firstDayOfMonth(viewMonth, viewYear);
+        const todayString = new Date().toDateString();
 
-        // Empty slots for previous month
-        for (let i = 0; i < firstDay; i++) {
-            calendarDays.push(<div key={`empty-${i}`} className="calendar-day empty"></div>);
-        }
+        const emptySlots = Array.from({ length: firstDay }, (_, index) => (
+            <div key={`empty-${index}`} className="calendar-day empty"></div>
+        ));
 
-        // Days of current month
-        for (let d = 1; d <= days; d++) {
-            const isSelected = value === formatDateOnly(new Date(year, month, d));
-            const isToday = new Date().toDateString() === new Date(year, month, d).toDateString();
+        const dayCells = Array.from({ length: days }, (_, index) => {
+            const dayNumber = index + 1;
+            const cellDate = new Date(viewYear, viewMonth, dayNumber);
+            const isoDate = formatDateOnly(cellDate);
+            const isSelected = value === isoDate;
+            const isToday = todayString === cellDate.toDateString();
 
-            calendarDays.push(
+            return (
                 <button
                     type="button"
-                    key={d}
+                    key={dayNumber}
                     className={`calendar-day ${isSelected ? 'selected' : ''} ${isToday ? 'today' : ''}`}
-                    onClick={() => handleDateSelect(d)}
-                    aria-label={formatDateOnly(new Date(year, month, d))}
+                    onClick={() => handleDateSelect(dayNumber)}
+                    disabled={disabled}
+                    aria-label={isoDate}
                     aria-pressed={isSelected}
                 >
-                    {d}
+                    {dayNumber}
                 </button>
             );
-        }
+        });
 
-        return calendarDays;
+        return [...emptySlots, ...dayCells];
     };
 
     const displayDate = parsedValue
@@ -117,9 +199,11 @@ const CustomDatePicker = ({
             ref={containerRef}
             onBlur={handleContainerBlur}
             onKeyDown={(event) => {
-                if (event.key === 'Escape') {
+                if (event.key === 'Escape' && popupVisible) {
+                    event.stopPropagation();
                     setIsOpen(false);
-                    onBlur?.();
+                    triggerRef.current?.focus();
+                    onBlurRef.current?.();
                 }
             }}
         >
@@ -134,31 +218,95 @@ const CustomDatePicker = ({
                     ref={triggerRef}
                     id={id}
                     type="button"
-                    className={`custom-datepicker-trigger ${isOpen ? 'active' : ''} ${isInvalid ? 'invalid' : ''}`.trim()}
+                    disabled={disabled}
+                    className={`custom-datepicker-trigger ${popupVisible ? 'active' : ''} ${isInvalid ? 'invalid' : ''} ${disabled ? 'disabled' : ''}`.trim()}
                     onClick={() => {
+                        if (disabled) return;
                         setViewSelection(null);
+                        if (!isOpen) {
+                            setOpenUpward(shouldOpenUpward(triggerRef.current));
+                        }
                         setIsOpen(!isOpen);
                     }}
                     aria-label={label || placeholder}
-                    aria-expanded={isOpen}
+                    aria-expanded={popupVisible}
+                    aria-haspopup="dialog"
                     aria-invalid={isInvalid ? 'true' : undefined}
                     aria-describedby={ariaDescribedBy || undefined}
                 >
                     <span className={`selected-date ${!value ? 'placeholder' : ''}`}>
                         {displayDate}
                     </span>
-                    <CalendarIcon size={18} className="calendar-icon" />
+                    <CalendarIcon size={18} className="calendar-icon" aria-hidden="true" />
                 </button>
 
-                {isOpen && (
-                    <div className="calendar-popup">
+                {popupVisible && (
+                    <div
+                        className={`calendar-popup ${openUpward ? 'calendar-popup-top' : ''}`.trim()}
+                        role="dialog"
+                        aria-label={label ? `${label} calendar` : 'Calendar'}
+                    >
                         <div className="calendar-header">
-                            <button type="button" aria-label="Previous month" onClick={(e) => { e.stopPropagation(); changeMonth(-1); }} className="nav-btn"><ChevronLeft size={16} /></button>
-                            <span className="month-year">{monthNames[viewDate.getMonth()]} {viewDate.getFullYear()}</span>
-                            <button type="button" aria-label="Next month" onClick={(e) => { e.stopPropagation(); changeMonth(1); }} className="nav-btn"><ChevronRight size={16} /></button>
+                            <button
+                                type="button"
+                                aria-label="Previous month"
+                                onClick={(e) => { e.stopPropagation(); changeMonth(-1); }}
+                                className="nav-btn"
+                                disabled={disabled}
+                            >
+                                <ChevronLeft size={16} aria-hidden="true" />
+                            </button>
+
+                            <div className="calendar-nav-selects">
+                                <select
+                                    className="calendar-select calendar-month-select"
+                                    aria-label="Select month"
+                                    value={viewMonth}
+                                    disabled={disabled}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => handleMonthChange(Number(e.target.value))}
+                                >
+                                    {MONTH_NAMES.map((name, index) => (
+                                        <option key={name} value={index}>
+                                            {name}
+                                        </option>
+                                    ))}
+                                </select>
+
+                                <select
+                                    className="calendar-select calendar-year-select"
+                                    aria-label="Select year"
+                                    value={viewYear}
+                                    disabled={disabled}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => handleYearChange(Number(e.target.value))}
+                                >
+                                    {yearOptions.map((yearOption) => (
+                                        <option key={yearOption} value={yearOption}>
+                                            {yearOption}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            <span className="month-year sr-only" aria-live="polite">
+                                {MONTH_NAMES[viewMonth]} {viewYear}
+                            </span>
+
+                            <button
+                                type="button"
+                                aria-label="Next month"
+                                onClick={(e) => { e.stopPropagation(); changeMonth(1); }}
+                                className="nav-btn"
+                                disabled={disabled}
+                            >
+                                <ChevronRight size={16} aria-hidden="true" />
+                            </button>
                         </div>
                         <div className="calendar-weekdays">
-                            {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map(d => <div key={d} className="weekday">{d}</div>)}
+                            {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => (
+                                <div key={d} className="weekday">{d}</div>
+                            ))}
                         </div>
                         <div className="calendar-grid">
                             {renderCalendar()}
