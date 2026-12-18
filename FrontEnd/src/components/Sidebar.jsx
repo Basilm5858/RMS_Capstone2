@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { BarChart3, FileText, Users, ClipboardList, UserCircle, TrendingUp, Settings, History, Building2, Menu, X, LogOut, LayoutDashboard, Calendar, Users2, ShieldCheck, UserCog } from 'lucide-react';
+import { BarChart3, Calendar, FileText, Users, ClipboardList, UserCircle, TrendingUp, History, Building2, Menu, X, LogOut, UserCog } from 'lucide-react';
 import { useAuth } from '../context/useAuth';
 import { useNotification } from '../context/useNotification';
 import './Sidebar.css';
@@ -14,18 +14,21 @@ const Sidebar = () => {
 
     const isActive = (path) => location.pathname === path;
 
-    // Navigation items based on role
     const getNavigationItems = () => {
         const items = [];
 
-        // Common items for all roles
         items.push({
             path: '/dashboard',
             icon: BarChart3,
             label: 'Dashboard',
         });
 
-        // My Requests - NOT for Board members
+        items.push({
+            path: '/calendar',
+            icon: Calendar,
+            label: 'Leave Calendar',
+        });
+
         if (!isBoard) {
             items.push({
                 path: '/my-requests',
@@ -34,7 +37,6 @@ const Sidebar = () => {
             });
         }
 
-        // Manager-specific items
         if (isManager) {
             items.push({
                 path: '/team-requests',
@@ -43,7 +45,6 @@ const Sidebar = () => {
             });
         }
 
-        // HR-specific items
         if (isHR) {
             items.push({
                 path: '/all-requests',
@@ -57,7 +58,6 @@ const Sidebar = () => {
             });
         }
 
-        // Board-specific items
         if (isBoard) {
             items.push({
                 path: '/history',
@@ -71,7 +71,6 @@ const Sidebar = () => {
             });
         }
 
-        // Leave Balance (all roles except Board)
         if (!isBoard) {
             items.push({
                 path: '/leave-balance',
@@ -80,7 +79,6 @@ const Sidebar = () => {
             });
         }
 
-        // Profile (all roles)
         items.push({
             path: '/profile',
             icon: UserCog,

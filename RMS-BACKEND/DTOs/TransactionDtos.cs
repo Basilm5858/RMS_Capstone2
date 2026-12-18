@@ -74,6 +74,24 @@ namespace RMS_BACKEND.DTOs
         public double CalculatedDays { get; set; }
         public bool CanEdit { get; set; }
         public bool CanCancel { get; set; }
+
+        // Leave Request Classification & Priority fields
+        public string PriorityLevel { get; set; } = "Normal";
+        public int PriorityScore { get; set; }
+        public string PriorityReason { get; set; } = string.Empty;
+        public bool IsPriorityManual { get; set; }
+        public string? ManualPriorityReason { get; set; }
+    }
+
+    public class UpdatePriorityRequestDto
+    {
+        [Required(AllowEmptyStrings = false)]
+        [StringLength(50, MinimumLength = 2)]
+        public string PriorityLevel { get; set; } = string.Empty;
+
+        [Required(AllowEmptyStrings = false)]
+        [StringLength(300, MinimumLength = 3)]
+        public string Reason { get; set; } = string.Empty;
     }
 
     public sealed class PagedResultDto<T>
