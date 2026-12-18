@@ -93,7 +93,7 @@ public class LeaveBalanceBehaviorTests(IsolatedRmsDatabaseFixture fixture)
             Assert.Equal(before.LeaveBalance, (await balance.GetLeaveBalanceAsync(employeeId, new DateTime(2026, 11, 22))).LeaveBalance);
 
             var service = new TransactionService(new TransactionRepository(db), new EmployeeRepository(db),
-                new RequestStateMachineService(), new LeaveCalculationService(),
+                new RequestStateMachineService(), new LeaveCalculationService(), new LeavePriorityService(),
                 new TransactionRequestValidator(db, balance, new LeaveCalculationService()), db);
             await service.ApproveTransactionAsync(fixture.HrEmployeeId, requestId, "final approval");
             var after = await balance.GetLeaveBalanceAsync(employeeId, new DateTime(2026, 11, 22));

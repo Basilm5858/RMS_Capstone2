@@ -14,6 +14,7 @@ namespace RMS_BACKEND.Services
         Task<TransactionResponseDto> CancelTransactionAsync(int employeeId, int transactionId);
         Task<TransactionResponseDto> ApproveTransactionAsync(int approverId, int transactionId, string responseMessage);
         Task<TransactionResponseDto> RejectTransactionAsync(int rejecterId, int transactionId, string responseMessage);
+        Task<TransactionResponseDto> SetRequestPriorityAsync(int actorId, int transactionId, UpdatePriorityRequestDto request);
         Task<TransactionResponseDto> GetTransactionByIdAsync(int transactionId, int requestingEmployeeId);
         Task<PagedResultDto<TransactionResponseDto>> GetMyRequestsAsync(int employeeId, int page, int pageSize);
         Task<PagedResultDto<TransactionResponseDto>> GetMyTeamRequestsAsync(int managerId, int page, int pageSize);
@@ -27,6 +28,7 @@ namespace RMS_BACKEND.Services
         private readonly IEmployeeRepository _employeeRepo;
         private readonly IRequestStateMachineService _stateMachine;
         private readonly ILeaveCalculationService _calculationService;
+        private readonly ILeavePriorityService _priorityService;
         private readonly TransactionRequestValidator _validator;
         private readonly ApplicationDbContext _db;
 
@@ -35,6 +37,7 @@ namespace RMS_BACKEND.Services
             IEmployeeRepository employeeRepo,
             IRequestStateMachineService stateMachine,
             ILeaveCalculationService calculationService,
+            ILeavePriorityService priorityService,
             TransactionRequestValidator validator,
             ApplicationDbContext db)
         {
@@ -42,6 +45,7 @@ namespace RMS_BACKEND.Services
             _employeeRepo = employeeRepo;
             _stateMachine = stateMachine;
             _calculationService = calculationService;
+            _priorityService = priorityService;
             _validator = validator;
             _db = db;
         }
@@ -133,15 +137,12 @@ namespace RMS_BACKEND.Services
         public async Task<TransactionResponseDto> UpdateTransactionAsync(int employeeId, UpdateTransactionRequestDto request, IReadOnlyList<MedicalDocumentInput>? documents = null)
         {
             await using var dbTransaction = await _db.Database.BeginTransactionAsync();
-            // Always acquire employee-level lock before request-level lock to serialize
-            // Create/Update balance checks for the same employee without deadlocks.
             await LockEmployeeRequestsAsync(employeeId);
             await LockRequestAsync(request.Id);
             var transaction = await _transactionRepo.GetByIdAsync(request.Id);
             if (transaction == null)
                 throw new KeyNotFoundException("Transaction not found");
 
-            // Check if employee can edit
             if (!_stateMachine.CanEdit(transaction.StatusID, employeeId, transaction.EmployeeId))
                 throw new ArgumentException("Cannot edit this request. Only pending requests can be edited.");
 
@@ -158,7 +159,6 @@ namespace RMS_BACKEND.Services
             await _validator.ValidateAsync(employee, request.TransactionTypesID, request.StartDate,
                 request.EndDate, request.SubstituteEmployeeId, request.LeaveRationale, transaction.Id);
 
-            // Update fields
             transaction.TransactionTypesID = request.TransactionTypesID;
             transaction.StartDate = request.StartDate;
             transaction.EndDate = request.EndDate;
@@ -203,7 +203,6 @@ namespace RMS_BACKEND.Services
             if (transaction == null)
                 throw new KeyNotFoundException("Transaction not found");
 
-            // Check if employee can cancel
             if (!_stateMachine.CanCancel(transaction.StatusID, employeeId, transaction.EmployeeId))
                 throw new ArgumentException("Cannot cancel this request. Request is already finalized.");
 
@@ -239,12 +238,10 @@ namespace RMS_BACKEND.Services
             if (role == "Manager" && transaction.Employee?.ManagerId != approverId)
                 throw new UnauthorizedAccessException("Request is outside this manager's team");
 
-            // Check if approver can approve
             if (!_stateMachine.CanApprove(transaction.StatusID, role, approver.DepartmentID, transaction.Employee?.ManagerId,
                 transaction.EmployeeId, approverId))
                 throw new UnauthorizedAccessException("You do not have permission to approve this request.");
 
-            // Update status
             var previousStatus = transaction.StatusID;
             var nextStatus = _stateMachine.GetNextStatusOnApproval(transaction.StatusID, role);
             transaction.StatusID = nextStatus;
@@ -284,12 +281,10 @@ namespace RMS_BACKEND.Services
             if (role == "Manager" && transaction.Employee?.ManagerId != rejecterId)
                 throw new UnauthorizedAccessException("Request is outside this manager's team");
 
-            // Check if rejecter can reject
             if (!_stateMachine.CanReject(transaction.StatusID, role, rejecter.DepartmentID, transaction.Employee?.ManagerId,
                 transaction.EmployeeId, rejecterId))
                 throw new UnauthorizedAccessException("You do not have permission to reject this request.");
 
-            // Update status
             var previousStatus = transaction.StatusID;
             var nextStatus = _stateMachine.GetNextStatusOnRejection(transaction.StatusID, role);
             transaction.StatusID = nextStatus;
@@ -308,6 +303,42 @@ namespace RMS_BACKEND.Services
             var result = await _transactionRepo.GetByIdAsync(updated.Id);
 
             return MapToDto(result!, rejecterId);
+        }
+
+        /// <summary>
+        /// Allows authorized Manager or HR/Board to manually adjust priority for a pending request.
+        /// Ordinary employees cannot change request priorities.
+        /// </summary>
+        public async Task<TransactionResponseDto> SetRequestPriorityAsync(int actorId, int transactionId, UpdatePriorityRequestDto request)
+        {
+            if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Trim().Length < 3)
+                throw new ArgumentException("A reason for manual priority adjustment is required.");
+
+            var transaction = await _transactionRepo.GetByIdAsync(transactionId);
+            if (transaction == null)
+                throw new KeyNotFoundException("Transaction not found");
+
+            if (_stateMachine.IsFinalStatus(transaction.StatusID))
+                throw new ArgumentException("Priority can only be adjusted for pending requests.");
+
+            var actor = await _employeeRepo.GetByIdAsync(actorId);
+            if (actor == null)
+                throw new UnauthorizedAccessException("Unknown user");
+
+            var role = _stateMachine.DetermineUserRole(actor.DepartmentID, actor.EmployeeRole == EmployeeRole.Manager);
+
+            // Ordinary employees or request owners cannot change priority
+            if (role == "Employee" || transaction.EmployeeId == actorId)
+                throw new UnauthorizedAccessException("You are not permitted to adjust request priority.");
+
+            if (role == "Manager" && transaction.Employee?.ManagerId != actorId)
+                throw new UnauthorizedAccessException("Request is outside your team scope.");
+
+            if (role is not ("Manager" or "HR" or "Board"))
+                throw new UnauthorizedAccessException("You do not have permission to adjust priority.");
+
+            _priorityService.SetManualPriority(transactionId, request.PriorityLevel, request.Reason, actorId);
+            return MapToDto(transaction, actorId);
         }
 
         public async Task<TransactionResponseDto> GetTransactionByIdAsync(int transactionId, int requestingEmployeeId)
@@ -338,7 +369,7 @@ namespace RMS_BACKEND.Services
         {
             var pageSpec = NormalizePage(page, pageSize);
             var transactions = await _transactionRepo.GetByManagerAsync(managerId, pageSpec.Skip, pageSpec.Take);
-            return ToPage(transactions, managerId, pageSpec.Page, pageSpec.Take);
+            return SortPendingByPriority(ToPage(transactions, managerId, pageSpec.Page, pageSpec.Take));
         }
 
         public async Task<PagedResultDto<TransactionResponseDto>> GetAllRequestsAsync(int requestingEmployeeId, string role, int page, int pageSize)
@@ -347,7 +378,7 @@ namespace RMS_BACKEND.Services
                 throw new UnauthorizedAccessException("Organization-wide requests require HR or Board");
             var pageSpec = NormalizePage(page, pageSize);
             var transactions = await _transactionRepo.GetAllAsync(pageSpec.Skip, pageSpec.Take);
-            return ToPage(transactions, requestingEmployeeId, pageSpec.Page, pageSpec.Take);
+            return SortPendingByPriority(ToPage(transactions, requestingEmployeeId, pageSpec.Page, pageSpec.Take));
         }
 
         public async Task<PagedResultDto<TransactionResponseDto>> GetFilteredRequestsAsync(DashboardFilterDto filter, int requestingEmployeeId, string role, int page, int pageSize)
@@ -364,7 +395,25 @@ namespace RMS_BACKEND.Services
                 pageSpec.Skip,
                 pageSpec.Take);
 
-            return ToPage(transactions, requestingEmployeeId, pageSpec.Page, pageSpec.Take);
+            return SortPendingByPriority(ToPage(transactions, requestingEmployeeId, pageSpec.Page, pageSpec.Take));
+        }
+
+        private PagedResultDto<TransactionResponseDto> SortPendingByPriority(PagedResultDto<TransactionResponseDto> pageResult)
+        {
+            var sortedItems = pageResult.Items
+                .OrderBy(item => _stateMachine.IsFinalStatus(item.StatusID) ? 1 : 0)
+                .ThenBy(item => _stateMachine.IsFinalStatus(item.StatusID) ? 99 : _priorityService.GetPriorityRank(item.PriorityLevel))
+                .ThenBy(item => _stateMachine.IsFinalStatus(item.StatusID) ? DateTime.MaxValue : item.CreationDate)
+                .ThenByDescending(item => item.Id)
+                .ToList();
+
+            return new PagedResultDto<TransactionResponseDto>
+            {
+                Items = sortedItems,
+                Page = pageResult.Page,
+                PageSize = pageResult.PageSize,
+                TotalCount = pageResult.TotalCount
+            };
         }
 
         private static (int Page, int Take, int Skip) NormalizePage(int page, int pageSize)
@@ -395,6 +444,7 @@ namespace RMS_BACKEND.Services
 
             var canEdit = _stateMachine.CanEdit(transaction.StatusID, requestingEmployeeId, transaction.EmployeeId);
             var canCancel = _stateMachine.CanCancel(transaction.StatusID, requestingEmployeeId, transaction.EmployeeId);
+            var priority = _priorityService.EvaluatePriority(transaction);
 
             return new TransactionResponseDto
             {
@@ -417,7 +467,12 @@ namespace RMS_BACKEND.Services
                 DepartmentName = transaction.Employee?.Department?.StatusName ?? "",
                 CalculatedDays = calculatedDays,
                 CanEdit = canEdit,
-                CanCancel = canCancel
+                CanCancel = canCancel,
+                PriorityLevel = priority.Level,
+                PriorityScore = priority.Score,
+                PriorityReason = priority.Reason,
+                IsPriorityManual = priority.IsManual,
+                ManualPriorityReason = priority.ManualReason
             };
         }
     }
