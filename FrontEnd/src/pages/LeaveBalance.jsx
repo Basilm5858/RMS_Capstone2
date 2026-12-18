@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { CalendarCheck, Calendar, Clock, ChevronDown, ChevronUp, X, Plus, Search, Users, User } from 'lucide-react';
+import { CalendarCheck, Calendar, Clock, ChevronDown, ChevronUp, X, Plus, Search, Users, User, AlertTriangle } from 'lucide-react';
 import { useAuth } from '../context/useAuth';
 import { useNotification } from '../context/useNotification';
 import leaveBalanceService from '../services/leaveBalanceService';
@@ -14,20 +14,22 @@ const LeaveBalance = () => {
     const { isHR, isBoard, isManager } = useAuth();
     const { showAlert } = useNotification();
     const [balance, setBalance] = useState(null);
+    const [myAlerts, setMyAlerts] = useState([]);
+    const [hrAlerts, setHrAlerts] = useState([]);
+    const [alertLevelFilter, setAlertLevelFilter] = useState('');
+    const [thresholds, setThresholds] = useState({ lowThreshold: 5, criticalThreshold: 2, exhaustedThreshold: 0 });
+    const [savingThresholds, setSavingThresholds] = useState(false);
     const [teamBalances, setTeamBalances] = useState([]);
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState(null);
 
-    // UI state
     const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
     const [showRequestModal, setShowRequestModal] = useState(false);
 
-    // Table filters
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedDept, setSelectedDept] = useState('');
     const [selectedLevel, setSelectedLevel] = useState('');
 
-    // Pagination
     const [currentPage, setCurrentPage] = useState(1);
     const [pageSize, setPageSize] = useState(10);
 
@@ -41,6 +43,18 @@ const LeaveBalance = () => {
             setLoadError(null);
             const myBalance = await leaveBalanceService.getMyBalance(null);
             setBalance(myBalance);
+
+            const myAlertData = await leaveBalanceService.getMyAlerts(null);
+            setMyAlerts(myAlertData?.alerts || []);
+
+            if (isHR || isBoard) {
+                const [hrAlertData, thresholdData] = await Promise.all([
+                    leaveBalanceService.getHrAlerts(alertLevelFilter, null),
+                    leaveBalanceService.getAlertThresholds()
+                ]);
+                setHrAlerts(hrAlertData?.alerts || []);
+                if (thresholdData) setThresholds(thresholdData);
+            }
 
             if (isManager || isHR || isBoard) {
                 let teamData = [];
@@ -58,19 +72,37 @@ const LeaveBalance = () => {
         } finally {
             setLoading(false);
         }
-    }, [isManager, isHR, isBoard, showAlert]);
+    }, [isManager, isHR, isBoard, alertLevelFilter, showAlert]);
 
     useEffect(() => {
         fetchBalanceData();
     }, [fetchBalanceData]);
 
+    const handleSaveThresholds = async (e) => {
+        e.preventDefault();
+        try {
+            setSavingThresholds(true);
+            const updated = await leaveBalanceService.updateAlertThresholds({
+                lowThreshold: Number(thresholds.lowThreshold),
+                criticalThreshold: Number(thresholds.criticalThreshold),
+                exhaustedThreshold: Number(thresholds.exhaustedThreshold)
+            });
+            setThresholds(updated);
+            showAlert('Alert thresholds updated', 'success');
+            fetchBalanceData();
+        } catch (err) {
+            showAlert(err.response?.data?.message || err.message || 'Failed to update thresholds', 'error');
+        } finally {
+            setSavingThresholds(false);
+        }
+    };
+
     if (loading) {
         return <Loading message="Loading leave balance..." />;
     }
 
-    // ── Derived filter & pagination data ──────────────────────────────────────
     const uniqueDepartments = [...new Set(teamBalances.map(e => e.departmentName))].filter(Boolean);
-    const uniqueLevels      = [...new Set(teamBalances.map(e => e.employeeLevel))].filter(Boolean);
+    const uniqueLevels = [...new Set(teamBalances.map(e => e.employeeLevel))].filter(Boolean);
 
     const filteredTeamBalances = teamBalances.filter(emp => {
         const name = emp.employeeName?.toLowerCase() || '';
@@ -78,22 +110,21 @@ const LeaveBalance = () => {
         const term = searchTerm.toLowerCase();
         return (
             (name.includes(term) || code.includes(term)) &&
-            (selectedDept  === '' || emp.departmentName === selectedDept) &&
-            (selectedLevel === '' || emp.employeeLevel  === selectedLevel)
+            (selectedDept === '' || emp.departmentName === selectedDept) &&
+            (selectedLevel === '' || emp.employeeLevel === selectedLevel)
         );
     });
 
-    const totalItems  = filteredTeamBalances.length;
-    const totalPages  = Math.ceil(totalItems / pageSize) || 1;
-    const startIndex  = (currentPage - 1) * pageSize;
-    const endIndex    = Math.min(startIndex + pageSize, totalItems);
+    const totalItems = filteredTeamBalances.length;
+    const totalPages = Math.ceil(totalItems / pageSize) || 1;
+    const startIndex = (currentPage - 1) * pageSize;
+    const endIndex = Math.min(startIndex + pageSize, totalItems);
     const paginatedRows = filteredTeamBalances.slice(startIndex, endIndex);
 
-    // Available balance usage percentage (capped 0-100) for progress bar
     const usagePct = balance
         ? Math.min(100, Math.max(0,
             (balance.leaveUsed / (balance.totalAccruedLeave || 1)) * 100
-          ))
+        ))
         : 0;
 
     return (
@@ -106,7 +137,20 @@ const LeaveBalance = () => {
                 </div>
             )}
 
-            {/* ── Hero Banner (matches Dashboard) ─────────────────────────── */}
+            {/* Employee Balance Alerts Banner */}
+            {myAlerts.length > 0 && (
+                <div className="alert alert-warning" role="alert" style={{ marginBottom: '1rem' }}>
+                    <AlertTriangle size={20} style={{ marginRight: '0.5rem' }} />
+                    <div>
+                        {myAlerts.map((al, idx) => (
+                            <div key={idx}>
+                                <strong>{al.alertLevel} Balance Alert:</strong> {al.message}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+
             <div className="lb-banner">
                 <div className="lb-banner-content">
                     <div>
@@ -122,7 +166,6 @@ const LeaveBalance = () => {
                 </div>
             </div>
 
-            {/* ── My Balance Section ───────────────────────────────────────── */}
             {balance && (
                 <section className="lb-section">
                     <div className="lb-section-header">
@@ -133,10 +176,7 @@ const LeaveBalance = () => {
                         </span>
                     </div>
 
-                    {/* Stat Cards — exact Dashboard pattern */}
                     <div className="lb-stats-grid">
-
-                        {/* Available Balance */}
                         <div className="stat-card lb-stat-available">
                             <div className="stat-content">
                                 <div className="stat-label">Available Balance</div>
@@ -144,7 +184,6 @@ const LeaveBalance = () => {
                                     {balance.leaveBalance?.toFixed(1) ?? 0}
                                     <span className="stat-unit">days</span>
                                 </div>
-                                {/* Usage progress bar */}
                                 <div className="lb-progress-track">
                                     <div
                                         className="lb-progress-fill"
@@ -160,7 +199,6 @@ const LeaveBalance = () => {
                             </div>
                         </div>
 
-                        {/* Annual Entitlement */}
                         <div className="stat-card lb-stat-entitlement">
                             <div className="stat-content">
                                 <div className="stat-label">Annual Entitlement</div>
@@ -173,10 +211,8 @@ const LeaveBalance = () => {
                                 <Calendar size={22} />
                             </div>
                         </div>
-
                     </div>
 
-                    {/* Details Card */}
                     <Card hoverable={false} className="lb-details-card">
                         <div className="lb-details-header">
                             <h3>Employee Details</h3>
@@ -223,7 +259,6 @@ const LeaveBalance = () => {
                                 <span className="data-value text-numeric">{balance.carryoverFromPreviousYear?.toFixed(1) ?? 0} days</span>
                             </div>
 
-                            {/* Technical / Calculation Details (collapsible) */}
                             {showTechnicalDetails && (
                                 <>
                                     <div className="lb-detail-divider" />
@@ -250,7 +285,103 @@ const LeaveBalance = () => {
                 </section>
             )}
 
-            {/* ── Team / All Employees Table ───────────────────────────────── */}
+            {/* HR Balance Alerts & Configurable Thresholds */}
+            {(isHR || isBoard) && (
+                <section className="lb-section">
+                    <div className="lb-section-header">
+                        <h2>Low / Critical / Exhausted Balance Alerts ({hrAlerts.length})</h2>
+                    </div>
+
+                    <Card hoverable={false} style={{ marginBottom: '1rem' }}>
+                        <form onSubmit={handleSaveThresholds} style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', alignItems: 'flex-end' }}>
+                            <div className="form-group">
+                                <label className="label">Low Threshold (days)</label>
+                                <input
+                                    type="number"
+                                    step="0.5"
+                                    className="input"
+                                    value={thresholds.lowThreshold}
+                                    onChange={e => setThresholds(prev => ({ ...prev, lowThreshold: e.target.value }))}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="label">Critical Threshold (days)</label>
+                                <input
+                                    type="number"
+                                    step="0.5"
+                                    className="input"
+                                    value={thresholds.criticalThreshold}
+                                    onChange={e => setThresholds(prev => ({ ...prev, criticalThreshold: e.target.value }))}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <label className="label">Exhausted Threshold (days)</label>
+                                <input
+                                    type="number"
+                                    step="0.5"
+                                    className="input"
+                                    value={thresholds.exhaustedThreshold}
+                                    onChange={e => setThresholds(prev => ({ ...prev, exhaustedThreshold: e.target.value }))}
+                                />
+                            </div>
+                            <div className="form-group">
+                                <CustomSelect
+                                    label="Filter Alert Level"
+                                    value={alertLevelFilter}
+                                    onChange={val => setAlertLevelFilter(val)}
+                                    options={[
+                                        { value: '', label: 'All Alert Levels' },
+                                        { value: 'Exhausted', label: 'Exhausted' },
+                                        { value: 'Critical', label: 'Critical' },
+                                        { value: 'Low', label: 'Low' }
+                                    ]}
+                                />
+                            </div>
+                            <button type="submit" className="btn btn-primary btn-sm" disabled={savingThresholds}>
+                                {savingThresholds ? 'Saving...' : 'Save Thresholds'}
+                            </button>
+                        </form>
+                    </Card>
+
+                    <Card hoverable={false}>
+                        <div className="table-container" style={{ borderRadius: 0, border: 'none', boxShadow: 'none' }}>
+                            <table className="table">
+                                <thead>
+                                    <tr>
+                                        <th>Employee</th>
+                                        <th>Department</th>
+                                        <th>Leave Type</th>
+                                        <th>Remaining Balance</th>
+                                        <th>Alert Level</th>
+                                        <th>Message</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {hrAlerts.length === 0 ? (
+                                        <tr>
+                                            <td colSpan="6" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                                                No active balance alerts matching filter.
+                                            </td>
+                                        </tr>
+                                    ) : (
+                                        hrAlerts.map((item, idx) => (
+                                            <tr key={`${item.employeeId}-${idx}`}>
+                                                <td>{item.employeeName}</td>
+                                                <td>{item.departmentName || '—'}</td>
+                                                <td>{item.leaveTypeName}</td>
+                                                <td>{item.remainingBalance?.toFixed(1)} days</td>
+                                                <td><span className="badge badge-pending">{item.alertLevel}</span></td>
+                                                <td>{item.message}</td>
+                                            </tr>
+                                        ))
+                                    )}
+                                </tbody>
+                            </table>
+                        </div>
+                    </Card>
+                </section>
+            )}
+
             {(isManager || isHR || isBoard) && teamBalances.length > 0 && (
                 <section className="lb-section">
                     <div className="lb-section-header">
@@ -265,7 +396,6 @@ const LeaveBalance = () => {
                     </div>
 
                     <Card hoverable={false}>
-                        {/* ── Filter Toolbar ──────────────────────────── */}
                         <div className="lb-filter-row">
                             <div className="form-group lb-filter-search">
                                 <label className="label">Search</label>
@@ -305,7 +435,6 @@ const LeaveBalance = () => {
                             </div>
                         </div>
 
-                        {/* ── Data Table (global .table class) ───────── */}
                         <div className="table-container" style={{ borderRadius: 0, border: 'none', boxShadow: 'none' }}>
                             <table className="table">
                                 <thead>
@@ -351,7 +480,6 @@ const LeaveBalance = () => {
                             </table>
                         </div>
 
-                        {/* ── Pagination ──────────────────────────────── */}
                         {totalItems > 0 && (
                             <div className="lb-pagination">
                                 <span className="lb-pagination-info">
@@ -398,7 +526,6 @@ const LeaveBalance = () => {
                 </section>
             )}
 
-            {/* ── Request Leave Modal ──────────────────────────────────────── */}
             {showRequestModal && (
                 <div className="lb-modal-overlay" onClick={() => setShowRequestModal(false)}>
                     <div className="lb-modal" onClick={e => e.stopPropagation()}>
