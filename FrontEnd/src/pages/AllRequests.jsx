@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Eye, CheckCircle, XCircle, AlertCircle, X, Filter } from 'lucide-react';
+import { Eye, CheckCircle, XCircle, AlertCircle, X, Filter, SlidersHorizontal } from 'lucide-react';
 import transactionService from '../services/transactionService';
+import requestService from '../services/requestService';
 import { useAuth } from '../context/useAuth';
 import { useNotification } from '../context/useNotification';
 import Card from '../components/Card';
@@ -10,9 +11,16 @@ import CustomDatePicker from '../components/CustomDatePicker';
 import QuickInsightsPopover from '../components/QuickInsightsPopover';
 import './MyRequests.css';
 import { overlapsDateRange } from '../utils/dateRange';
-import { statusLabel, statusFilterOptions, matchesStatusFilter, statusBadgeClass } from '../utils/status';
+import {
+    statusLabel,
+    statusFilterOptions,
+    matchesStatusFilter,
+    statusBadgeClass,
+    PRIORITY_LEVELS,
+    priorityBadgeStyle,
+    compareRequestsByPriority
+} from '../utils/status';
 
-// Normalize raw DB status strings to clean English labels
 const normalizeStatus = (raw) => {
     if (!raw) return 'Unknown';
     const map = {
@@ -34,15 +42,17 @@ const AllRequests = () => {
     const [error, setError] = useState(null);
     const [showModal, setShowModal] = useState(false);
     const [selectedRequest, setSelectedRequest] = useState(null);
+    const [sortBy, setSortBy] = useState('priority');
 
-    // Filters state
     const [filters, setFilters] = useState({
         status: '',
+        priority: '',
         employee: '',
         department: '',
         type: '',
         startDate: '',
-        endDate: ''
+        endDate: '',
+        submittedFrom: ''
     });
 
     useEffect(() => {
@@ -66,43 +76,40 @@ const AllRequests = () => {
     const filteredRequests = useMemo(() => {
         let filtered = [...requests];
 
-        // Status filter
         if (filters.status) {
             filtered = filtered.filter(req => matchesStatusFilter(req.statusID, filters.status));
         }
 
-        // Employee filter
+        if (filters.priority) {
+            filtered = filtered.filter(req => req.priorityLevel === filters.priority);
+        }
+
         if (filters.employee) {
             filtered = filtered.filter(req =>
                 req.employeeName?.toLowerCase().includes(filters.employee.toLowerCase())
             );
         }
 
-        // Department filter
         if (filters.department) {
             filtered = filtered.filter(req => req.departmentName === filters.department);
         }
 
-        // Type filter
         if (filters.type) {
             filtered = filtered.filter(req => req.transactionTypeName === filters.type);
         }
 
-        // Date range filter
         if (filters.startDate || filters.endDate) {
             filtered = filtered.filter(req => overlapsDateRange(req, filters.startDate, filters.endDate));
         }
 
-        // Sort: Pending requests first
-        filtered.sort((a, b) => {
-            const isPendingA = [1, 2].includes(a.statusID) ? 0 : 1;
-            const isPendingB = [1, 2].includes(b.statusID) ? 0 : 1;
-            if (isPendingA !== isPendingB) return isPendingA - isPendingB;
-            return b.id - a.id; // Then by ID descending
-        });
+        if (filters.submittedFrom) {
+            const fromTime = new Date(filters.submittedFrom).setHours(0, 0, 0, 0);
+            filtered = filtered.filter(req => new Date(req.creationDate).getTime() >= fromTime);
+        }
 
+        filtered.sort((a, b) => compareRequestsByPriority(a, b, sortBy));
         return filtered;
-    }, [requests, filters]);
+    }, [requests, filters, sortBy]);
 
     const handleFilterChange = (key, value) => {
         setFilters(prev => ({ ...prev, [key]: value }));
@@ -111,12 +118,36 @@ const AllRequests = () => {
     const clearFilters = () => {
         setFilters({
             status: '',
+            priority: '',
             employee: '',
             department: '',
             type: '',
             startDate: '',
-            endDate: ''
+            endDate: '',
+            submittedFrom: ''
         });
+        setSortBy('priority');
+    };
+
+    const handleAdjustPriority = async (request) => {
+        const chosenLevel = await showPrompt(
+            `Enter priority level (${PRIORITY_LEVELS.join(', ')}):`,
+            request.priorityLevel || 'Normal'
+        );
+        if (!chosenLevel) return;
+
+        const reason = await showPrompt('Enter reason for manual priority adjustment:');
+        if (!reason || !reason.trim()) {
+            showAlert('A reason is required to adjust priority manually.', 'error');
+            return;
+        }
+
+        try {
+            await requestService.setPriority(request.id, chosenLevel.trim(), reason.trim());
+            fetchRequests();
+        } catch (err) {
+            showAlert('Error updating priority: ' + (err.response?.data?.message || err.message), 'error');
+        }
     };
 
     const handleApprove = async (request) => {
@@ -152,7 +183,6 @@ const AllRequests = () => {
         return <Loading message="Loading all requests..." />;
     }
 
-    // Get unique values for filter dropdowns
     const uniqueStatuses = statusFilterOptions(requests);
     const uniqueDepartments = [...new Set(requests.map(r => r.departmentName))].filter(Boolean);
     const uniqueTypes = [...new Set(requests.map(r => r.transactionTypeName))].filter(Boolean);
@@ -175,11 +205,10 @@ const AllRequests = () => {
                 </div>
             )}
 
-            {/* Advanced Filters */}
             <Card className="filters-card mb-3">
                 <div className="filters-header">
                     <Filter size={20} />
-                    <h3>Filters</h3>
+                    <h3>Filters & Sorting</h3>
                     <button className="btn btn-sm btn-secondary" onClick={clearFilters} style={{ marginLeft: 'auto' }}>
                         Clear All
                     </button>
@@ -210,6 +239,30 @@ const AllRequests = () => {
 
                     <div className="form-group">
                         <CustomSelect
+                            label="Priority"
+                            value={filters.priority}
+                            onChange={(val) => handleFilterChange('priority', val)}
+                            options={[
+                                { value: '', label: 'All Priorities' },
+                                ...PRIORITY_LEVELS.map(level => ({ value: level, label: level }))
+                            ]}
+                        />
+                    </div>
+
+                    <div className="form-group">
+                        <CustomSelect
+                            label="Sort Pending By"
+                            value={sortBy}
+                            onChange={(val) => setSortBy(val || 'priority')}
+                            options={[
+                                { value: 'priority', label: 'Priority (Urgent First)' },
+                                { value: 'submissionDate', label: 'Submission Date (Oldest First)' }
+                            ]}
+                        />
+                    </div>
+
+                    <div className="form-group">
+                        <CustomSelect
                             label="Status"
                             value={filters.status}
                             onChange={(val) => handleFilterChange('status', val)}
@@ -229,6 +282,14 @@ const AllRequests = () => {
                                 { value: '', label: 'All Types' },
                                 ...uniqueTypes.map(t => ({ value: t, label: t }))
                             ]}
+                        />
+                    </div>
+
+                    <div className="form-group">
+                        <CustomDatePicker
+                            label="Submitted From"
+                            value={filters.submittedFrom}
+                            onChange={(val) => handleFilterChange('submittedFrom', val)}
                         />
                     </div>
 
@@ -264,6 +325,7 @@ const AllRequests = () => {
                                     <th>Employee</th>
                                     <th>Department</th>
                                     <th>Type</th>
+                                    <th>Priority</th>
                                     <th>Start Date</th>
                                     <th>End Date</th>
                                     <th>Days</th>
@@ -285,6 +347,22 @@ const AllRequests = () => {
                                         </td>
                                         <td>{request.departmentName || 'N/A'}</td>
                                         <td>{request.transactionTypeName}</td>
+                                        <td>
+                                            <div>
+                                                <span
+                                                    className="badge"
+                                                    style={priorityBadgeStyle(request.priorityLevel)}
+                                                    title={request.priorityReason}
+                                                >
+                                                    {request.priorityLevel || 'Normal'}
+                                                </span>
+                                                {request.priorityReason && (
+                                                    <div style={{ fontSize: '0.75rem', color: '#6B7280', marginTop: '0.2rem' }}>
+                                                        {request.priorityReason}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </td>
                                         <td>
                                             <span className="date-cell">
                                                 {new Date(request.startDate).toLocaleDateString()}
@@ -318,6 +396,13 @@ const AllRequests = () => {
                                                     <>
                                                         <button
                                                             className="btn-icon"
+                                                            onClick={() => handleAdjustPriority(request)}
+                                                            title="Adjust Priority"
+                                                        >
+                                                            <SlidersHorizontal size={16} />
+                                                        </button>
+                                                        <button
+                                                            className="btn-icon"
                                                             onClick={() => handleApprove(request)}
                                                             title="Approve Request"
                                                         >
@@ -342,7 +427,6 @@ const AllRequests = () => {
                 )}
             </Card>
 
-            {/* Request Details Modal */}
             {showModal && selectedRequest && (
                 <div className="modal-overlay" onClick={() => setShowModal(false)}>
                     <div className="modal-content" onClick={(e) => e.stopPropagation()}>
@@ -358,6 +442,8 @@ const AllRequests = () => {
                                 <p><strong>Employee:</strong> {selectedRequest.employeeName}</p>
                                 <p><strong>Department:</strong> {selectedRequest.departmentName || 'N/A'}</p>
                                 <p><strong>Type:</strong> {selectedRequest.transactionTypeName}</p>
+                                <p><strong>Priority:</strong> {selectedRequest.priorityLevel || 'Normal'} (Score: {selectedRequest.priorityScore ?? 0})</p>
+                                <p><strong>Priority Reason:</strong> {selectedRequest.priorityReason || 'Standard Request'}</p>
                                 <p><strong>Start Date:</strong> {new Date(selectedRequest.startDate).toLocaleDateString()}</p>
                                 <p><strong>End Date:</strong> {new Date(selectedRequest.endDate).toLocaleDateString()}</p>
                                 <p><strong>Days:</strong> {selectedRequest.calculatedDays}</p>

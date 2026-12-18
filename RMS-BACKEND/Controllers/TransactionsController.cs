@@ -21,9 +21,6 @@ namespace RMS_BACKEND.Controllers
             _db = db;
         }
 
-        /// <summary>
-        /// Check whether a leave date range overlaps an existing active request for the current employee
-        /// </summary>
         [HttpPost("check-overlap")]
         [Consumes("application/json")]
         public async Task<ActionResult<CheckOverlapResponseDto>> CheckOverlap(
@@ -42,9 +39,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Create a new leave request
-        /// </summary>
         [HttpPost]
         [Consumes("application/json")]
         public async Task<ActionResult<TransactionResponseDto>> CreateTransaction(
@@ -79,9 +73,6 @@ namespace RMS_BACKEND.Controllers
             catch (Exception ex) { return ApiError.Map(this, ex); }
         }
 
-        /// <summary>
-        /// Update a pending leave request (only while Pending)
-        /// </summary>
         [HttpPut("{id}")]
         [Consumes("application/json")]
         public async Task<ActionResult<TransactionResponseDto>> UpdateTransaction(
@@ -144,9 +135,6 @@ namespace RMS_BACKEND.Controllers
             return File(document.Content, document.MimeType, document.OriginalName);
         }
 
-        /// <summary>
-        /// Cancel a leave request (before final decision)
-        /// </summary>
         [HttpPost("{id}/cancel")]
         public async Task<ActionResult<TransactionResponseDto>> CancelTransaction(
             int id)
@@ -162,9 +150,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Approve a leave request (Manager/HR/Board)
-        /// </summary>
         [HttpPost("{id}/approve")]
         public async Task<ActionResult<TransactionResponseDto>> ApproveTransaction(
             int id,
@@ -182,9 +167,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Reject a leave request (Manager/HR/Board)
-        /// </summary>
         [HttpPost("{id}/reject")]
         public async Task<ActionResult<TransactionResponseDto>> RejectTransaction(
             int id,
@@ -203,8 +185,26 @@ namespace RMS_BACKEND.Controllers
         }
 
         /// <summary>
-        /// Get a specific transaction by ID
+        /// Manually adjust priority for a pending request (Manager/HR/Board only)
         /// </summary>
+        [HttpPost("{id}/priority")]
+        [Authorize(Roles = "Manager,HR,Board")]
+        public async Task<ActionResult<TransactionResponseDto>> SetRequestPriority(
+            int id,
+            [FromBody] UpdatePriorityRequestDto request)
+        {
+            try
+            {
+                var result = await _transactionService.SetRequestPriorityAsync(User.EmployeeId(), id, request);
+                return Ok(result);
+            }
+            catch (UnauthorizedAccessException) { return Forbid(); }
+            catch (Exception ex)
+            {
+                return ApiError.Map(this, ex);
+            }
+        }
+
         [HttpGet("{id}")]
         public async Task<ActionResult<TransactionResponseDto>> GetTransaction(
             int id)
@@ -221,9 +221,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get my own requests (Employee)
-        /// </summary>
         [HttpGet("my-requests")]
         public async Task<ActionResult<PagedResultDto<TransactionResponseDto>>> GetMyRequests(
             [FromQuery] int page = 1, [FromQuery] int pageSize = 100)
@@ -239,9 +236,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get my team's requests (Manager)
-        /// </summary>
         [HttpGet("my-team-requests")]
         [Authorize(Roles = "Manager")]
         public async Task<ActionResult<PagedResultDto<TransactionResponseDto>>> GetMyTeamRequests(
@@ -258,9 +252,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get all requests (HR/Board)
-        /// </summary>
         [HttpGet("all")]
         [Authorize(Roles = "HR,Board")]
         public async Task<ActionResult<PagedResultDto<TransactionResponseDto>>> GetAllRequests(
@@ -277,9 +268,6 @@ namespace RMS_BACKEND.Controllers
             }
         }
 
-        /// <summary>
-        /// Get filtered requests with filters
-        /// </summary>
         [HttpPost("filter")]
         public async Task<ActionResult<PagedResultDto<TransactionResponseDto>>> GetFilteredRequests(
             [FromBody] DashboardFilterDto filter,

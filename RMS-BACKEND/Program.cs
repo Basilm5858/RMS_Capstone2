@@ -47,6 +47,7 @@ builder.Services.AddScoped<ILeaveCalculationService, LeaveCalculationService>();
 builder.Services.AddScoped<IRequestStateMachineService, RequestStateMachineService>();
 builder.Services.AddScoped<ILeaveBalanceService, LeaveBalanceService>();
 builder.Services.AddScoped<ILeaveCalendarService, LeaveCalendarService>();
+builder.Services.AddSingleton<ILeavePriorityService, LeavePriorityService>();
 builder.Services.AddScoped<ITransactionService, TransactionService>();
 builder.Services.AddScoped<TransactionRequestValidator>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();

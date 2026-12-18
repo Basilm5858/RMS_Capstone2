@@ -10,9 +10,16 @@ import { useNotification } from '../context/useNotification';
 import QuickInsightsPopover from '../components/QuickInsightsPopover';
 import './MyRequests.css';
 import { overlapsDateRange } from '../utils/dateRange';
-import { statusLabel, statusFilterOptions, matchesStatusFilter, statusBadgeClass } from '../utils/status';
+import {
+    statusLabel,
+    statusFilterOptions,
+    matchesStatusFilter,
+    statusBadgeClass,
+    PRIORITY_LEVELS,
+    priorityBadgeStyle,
+    compareRequestsByPriority
+} from '../utils/status';
 
-// Normalize raw DB status strings to clean English labels
 const normalizeStatus = (raw) => {
     if (!raw) return 'Unknown';
     const map = {
@@ -35,10 +42,11 @@ const HRRequests = () => {
     const [selectedRequest, setSelectedRequest] = useState(null);
     const { showAlert, showConfirm, showPrompt } = useNotification();
     const [modalMode, setModalMode] = useState('view');
+    const [sortBy, setSortBy] = useState('priority');
 
-    // Filters state
     const [filters, setFilters] = useState({
         status: '',
+        priority: '',
         type: '',
         startDate: '',
         endDate: ''
@@ -52,9 +60,7 @@ const HRRequests = () => {
         try {
             setLoading(true);
             setError(null);
-            // Fetch all requests then filter to HR department only
             const data = await transactionService.getAllRequests();
-            // Filter to show only requests from HR department employees
             const hrRequests = (data || []).filter(
                 r => r.departmentName?.toLowerCase().includes('hr') ||
                     r.departmentName?.toLowerCase().includes('human')
@@ -71,31 +77,25 @@ const HRRequests = () => {
     const filteredRequests = useMemo(() => {
         let filtered = [...requests];
 
-        // Status filter
         if (filters.status) {
             filtered = filtered.filter(req => matchesStatusFilter(req.statusID, filters.status));
         }
 
-        // Type filter
+        if (filters.priority) {
+            filtered = filtered.filter(req => req.priorityLevel === filters.priority);
+        }
+
         if (filters.type) {
             filtered = filtered.filter(req => req.transactionTypeName === filters.type);
         }
 
-        // Date range filter
         if (filters.startDate || filters.endDate) {
             filtered = filtered.filter(req => overlapsDateRange(req, filters.startDate, filters.endDate));
         }
 
-        // Sort: Pending requests first
-        filtered.sort((a, b) => {
-            const isPendingA = [1, 2].includes(a.statusID) ? 0 : 1;
-            const isPendingB = [1, 2].includes(b.statusID) ? 0 : 1;
-            if (isPendingA !== isPendingB) return isPendingA - isPendingB;
-            return b.id - a.id; // Then by ID descending
-        });
-
+        filtered.sort((a, b) => compareRequestsByPriority(a, b, sortBy));
         return filtered;
-    }, [requests, filters]);
+    }, [requests, filters, sortBy]);
 
     const handleFilterChange = (key, value) => {
         setFilters(prev => ({ ...prev, [key]: value }));
@@ -104,13 +104,13 @@ const HRRequests = () => {
     const clearFilters = () => {
         setFilters({
             status: '',
+            priority: '',
             type: '',
             startDate: '',
             endDate: ''
         });
+        setSortBy('priority');
     };
-
-
 
     const handleEdit = (request) => {
         setSelectedRequest(request);
@@ -164,7 +164,6 @@ const HRRequests = () => {
         return <Loading message="Loading HR requests..." />;
     }
 
-    // Get unique statuses and types for filter dropdowns
     const uniqueStatuses = statusFilterOptions(requests);
     const uniqueTypes = [...new Set(requests.map(r => r.transactionTypeName))].filter(Boolean);
 
@@ -173,7 +172,6 @@ const HRRequests = () => {
             <div className="page-header">
                 <h1>HR Requests {filteredRequests.length > 0 && `(${filteredRequests.length})`}</h1>
                 <div className="action-buttons">
-                    {/* Only HR can create requests, Board is view-only */}
                     {isHR && (
                         <button className="btn btn-primary" onClick={() => {
                             setSelectedRequest(null);
@@ -199,16 +197,41 @@ const HRRequests = () => {
                 </div>
             )}
 
-            {/* Advanced Filters */}
             <Card className="filters-card mb-3">
                 <div className="filters-header">
                     <Filter size={20} />
-                    <h3>Filters</h3>
+                    <h3>Filters & Sorting</h3>
                     <button className="btn btn-sm btn-secondary" onClick={clearFilters} style={{ marginLeft: 'auto' }}>
                         Clear All
                     </button>
                 </div>
                 <div className="filter-grid">
+                    <div className="form-group">
+                        <label className="label">Priority</label>
+                        <select
+                            className="select"
+                            value={filters.priority}
+                            onChange={(e) => handleFilterChange('priority', e.target.value)}
+                        >
+                            <option value="">All Priorities</option>
+                            {PRIORITY_LEVELS.map(level => (
+                                <option key={level} value={level}>{level}</option>
+                            ))}
+                        </select>
+                    </div>
+
+                    <div className="form-group">
+                        <label className="label">Sort Pending By</label>
+                        <select
+                            className="select"
+                            value={sortBy}
+                            onChange={(e) => setSortBy(e.target.value)}
+                        >
+                            <option value="priority">Priority (Urgent First)</option>
+                            <option value="submissionDate">Submission Date (Oldest First)</option>
+                        </select>
+                    </div>
+
                     <div className="form-group">
                         <label className="label">Status</label>
                         <select
@@ -275,6 +298,7 @@ const HRRequests = () => {
                                     <th>ID</th>
                                     <th>Employee</th>
                                     <th>Type</th>
+                                    <th>Priority</th>
                                     <th>Start Date</th>
                                     <th>End Date</th>
                                     <th>Days</th>
@@ -295,6 +319,22 @@ const HRRequests = () => {
                                             />
                                         </td>
                                         <td>{request.transactionTypeName}</td>
+                                        <td>
+                                            <div>
+                                                <span
+                                                    className="badge"
+                                                    style={priorityBadgeStyle(request.priorityLevel)}
+                                                    title={request.priorityReason}
+                                                >
+                                                    {request.priorityLevel || 'Normal'}
+                                                </span>
+                                                {request.priorityReason && (
+                                                    <div style={{ fontSize: '0.75rem', color: '#6B7280', marginTop: '0.2rem' }}>
+                                                        {request.priorityReason}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </td>
                                         <td>{new Date(request.startDate).toLocaleDateString()}</td>
                                         <td>{new Date(request.endDate).toLocaleDateString()}</td>
                                         <td>{request.calculatedDays}</td>
@@ -312,7 +352,6 @@ const HRRequests = () => {
                                                 >
                                                     <Eye size={16} />
                                                 </button>
-                                                {/* Board can approve/reject HR requests (only if not already in final status) */}
                                                 {isBoard && request.statusID === 1 && (
                                                     <>
                                                         <button
@@ -333,7 +372,6 @@ const HRRequests = () => {
                                                         </button>
                                                     </>
                                                 )}
-                                                {/* Only HR can edit/cancel their own requests */}
                                                 {isHR && request.canEdit && (
                                                     <button
                                                         className="btn-icon btn-edit"
@@ -362,7 +400,6 @@ const HRRequests = () => {
                 )}
             </Card>
 
-            {/* Request Modal */}
             {showModal && (
                 <div className="modal-overlay" onClick={() => setShowModal(false)}>
                     <div className="modal-content" onClick={(e) => e.stopPropagation()}>
