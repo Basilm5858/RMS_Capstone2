@@ -4,6 +4,7 @@ import { useNotification } from '../context/useNotification';
 import employeeService from '../services/employeeService';
 import requestService from '../services/requestService';
 import CustomSelect from './CustomSelect';
+import { formatDateOnly } from '../utils/dateOnly';
 import CustomDatePicker from './CustomDatePicker';
 import FieldError from './FieldError';
 import './RequestForm.css';
@@ -82,7 +83,12 @@ const RequestForm = ({
     } = useEarlyValidation(leaveRequestValidationSchema);
 
     const isSickLeave = parseInt(formData.transactionTypesID, 10) === SICK_LEAVE_TYPE_ID;
+const today = formatDateOnly(new Date());
 
+const minEndDate =
+    formData.startDate && formData.startDate > today
+        ? formData.startDate
+        : today;
     const getValidationContext = (
         existingCount = existingMedicalDocumentsRef.current.length,
         currentOverlapState = overlapStateRef.current
@@ -462,27 +468,29 @@ const RequestForm = ({
             <div className="form-row">
                 <div className="form-group">
                     <CustomDatePicker
-                        id="request-start-date"
-                        label="Start Date *"
-                        value={formData.startDate}
-                        onChange={(val) => handleCustomChange('startDate', val)}
-                        onBlur={() => handleBlur('startDate')}
-                        error={startDateA11y.error}
-                        ariaDescribedBy={startDateA11y.ariaDescribedBy}
-                    />
+    id="request-start-date"
+    label="Start Date *"
+    value={formData.startDate}
+    onChange={(val) => handleCustomChange('startDate', val)}
+    onBlur={() => handleBlur('startDate')}
+    error={startDateA11y.error}
+    ariaDescribedBy={startDateA11y.ariaDescribedBy}
+    minDate={today}
+/>
                     <FieldError id={startDateA11y.errorId} error={startDateA11y.error} />
                 </div>
 
                 <div className="form-group">
                     <CustomDatePicker
-                        id="request-end-date"
-                        label="End Date *"
-                        value={formData.endDate}
-                        onChange={(val) => handleCustomChange('endDate', val)}
-                        onBlur={() => handleBlur('endDate')}
-                        error={endDateA11y.error}
-                        ariaDescribedBy={endDateA11y.ariaDescribedBy}
-                    />
+    id="request-end-date"
+    label="End Date *"
+    value={formData.endDate}
+    onChange={(val) => handleCustomChange('endDate', val)}
+    onBlur={() => handleBlur('endDate')}
+    error={endDateA11y.error}
+    ariaDescribedBy={endDateA11y.ariaDescribedBy}
+    minDate={minEndDate}
+/>
                     <FieldError id={endDateA11y.errorId} error={endDateA11y.error} />
                     {!endDateA11y.error && overlapState.status === 'checking' && (
                         <div className="field-checking-hint" aria-live="polite">
