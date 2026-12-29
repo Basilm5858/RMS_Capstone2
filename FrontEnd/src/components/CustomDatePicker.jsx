@@ -77,6 +77,7 @@ const CustomDatePicker = ({
     disabled = false,
     minYear,
     maxYear,
+    minDate = null,
 }) => {
     const [isOpen, setIsOpen] = useState(false);
     const [openUpward, setOpenUpward] = useState(false);
@@ -123,13 +124,17 @@ const CustomDatePicker = ({
     const daysInMonth = (month, year) => new Date(year, month + 1, 0).getDate();
     const firstDayOfMonth = (month, year) => new Date(year, month, 1).getDay();
 
-    const handleDateSelect = (day) => {
-        if (disabled) return;
-        const selectedDate = new Date(viewYear, viewMonth, day);
-        onChange(formatDateOnly(selectedDate));
-        setIsOpen(false);
-        triggerRef.current?.focus();
-    };
+const handleDateSelect = (day) => {
+    if (disabled) return;
+
+    const selectedDate = new Date(viewYear, viewMonth, day);
+
+    if (minDate && selectedDate < parseDateOnly(minDate)) return;
+
+    onChange(formatDateOnly(selectedDate));
+    setIsOpen(false);
+    triggerRef.current?.focus();
+};
 
     const handleContainerBlur = (event) => {
         if (!containerRef.current?.contains(event.relatedTarget)) {
@@ -170,19 +175,20 @@ const CustomDatePicker = ({
             const isoDate = formatDateOnly(cellDate);
             const isSelected = value === isoDate;
             const isToday = todayString === cellDate.toDateString();
+            const isBeforeMinDate = minDate && cellDate < parseDateOnly(minDate);
 
             return (
                 <button
-                    type="button"
-                    key={dayNumber}
-                    className={`calendar-day ${isSelected ? 'selected' : ''} ${isToday ? 'today' : ''}`}
-                    onClick={() => handleDateSelect(dayNumber)}
-                    disabled={disabled}
-                    aria-label={isoDate}
-                    aria-pressed={isSelected}
-                >
-                    {dayNumber}
-                </button>
+    type="button"
+    key={dayNumber}
+    className={`calendar-day ${isSelected ? 'selected' : ''} ${isToday ? 'today' : ''} ${isBeforeMinDate ? 'disabled' : ''}`}
+    onClick={() => handleDateSelect(dayNumber)}
+    disabled={disabled || isBeforeMinDate}
+    aria-label={isoDate}
+    aria-pressed={isSelected}
+>
+    {dayNumber}
+</button>
             );
         });
 
